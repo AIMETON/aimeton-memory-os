@@ -152,6 +152,10 @@ owner consent, identity/audience policy and independent external reviewer
 admission. External findings must never automatically update E0, E3/E4 or
 cause engineering operations. Current G3 remains synthetic only.
 
+## Research: governed external knowledge admission
+
+[TrojanPony — memory admission and affected lineage](docs/architecture/TROJANPONY_GOVERNED_MEMORY_ADMISSION_RESEARCH_2026-12-02.md) captures candidate revocation semantics, perception/assumptions/validity scope and synthetic negative tests; research only, no runtime or policy change.
+
 ## Repository layout
 
 - docs/architecture — contracts and architecture decisions
