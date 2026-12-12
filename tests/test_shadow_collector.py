@@ -493,5 +493,90 @@ class ShadowCollectorTest(unittest.TestCase):
             self.assertEqual(fresh.retries_used,0)
 
 
+    def test_representation_versions_preserve_originals_and_replay_traces(self):
+        from aimeton_memory_os.live_shadow import process_shadow_store
+        from aimeton_memory_os.mission_context import compile_mission_context
+        repo = "AIMETON/Choke_ring_antenna"
+        stamp = "2026-12-12T12:00:00Z"
+        original_event = {"id": 101, "created_at": stamp, "event": "closed",
+                          "issue": {"id": 17, "number": 7, "state": "closed", "title": "first"}}
+        original_run = {"id": 201, "created_at": stamp, "updated_at": stamp,
+                        "status": "completed", "conclusion": "success",
+                        "repository": {"id": 5, "full_name": repo, "description": "old"}}
+        event = {**original_event, "issue": {**original_event["issue"], "title": "later"}}
+        run = {**original_run, "repository": {**original_run["repository"], "description": "new"}}
+        class Source:
+            def get_page(self, path, page, per_page=100):
+                return ([event] if "/issues/events" in path else
+                        [run] if "/actions/runs" in path else [])
+        from aimeton_memory_os.collector import _event_envelope, _workflow_run_envelope
+        with tempfile.TemporaryDirectory() as root:
+            db, traces = Path(root)/"shadow.db", Path(root)/"traces"
+            store = SQLiteShadowStore(db)
+            try:
+                originals = [_event_envelope(repo, original_event, partition="development"),
+                             _workflow_run_envelope(repo, original_run, partition="development")]
+                for item in originals:
+                    store.append(item)
+                process_shadow_store(db, traces)
+                old_traces = {p.name:p.read_bytes() for p in traces.glob("*.json")
+                              if not p.name.startswith(".")}
+                result = collect_repository(repo,store,Source(),source_mode="activity_stream")
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["appended"],2)
+                self.assertEqual(store.count(),4)
+                self.assertEqual(result["streams"]["issue_events"]["representation_variants"]["nested_context_only"],1)
+                self.assertEqual(result["streams"]["workflow_runs"]["representation_variants"]["nested_context_only"],1)
+                variants = [e for e in store.iter_envelopes() if e["source_type"] == "github.source_representation_variant"]
+                self.assertEqual(len(variants),2)
+                self.assertEqual({e["payload"]["original_digest"] for e in variants}, {e["digest"] for e in originals})
+                self.assertEqual({e["payload"]["classification"] for e in variants},{"nested_context_only"})
+                self.assertTrue(all(e in store.iter_envelopes() for e in originals))
+                process_shadow_store(db,traces,verify_all=True)
+                self.assertTrue(all((traces/n).read_bytes() == raw for n,raw in old_traces.items()))
+                context = compile_mission_context(db,project=repo,authorized_repositories=[repo])
+                self.assertEqual(sum(e["claim_status"]=="REPRESENTATION_ONLY_NOT_EVENT_AUTHORITY"
+                                     for e in context["history"]),2)
+                self.assertEqual(collect_repository(repo,store,Source(),source_mode="activity_stream")["appended"],0)
+            finally:
+                store.close()
+
+    def test_semantic_conflict_retained_and_later_items_acquired_without_cursor_commit(self):
+        from aimeton_memory_os.collector import _workflow_run_envelope, EvidenceCollision
+        repo = "AIMETON/Choke_ring_antenna"
+        stamp = "2026-12-12T12:00:00Z"
+        old = {"id":10, "created_at":stamp, "updated_at":stamp, "status":"completed","conclusion":"success"}
+        changed = {**old,"conclusion":"failure"}
+        later = {**old,"id":11}
+        class Source:
+            rows = [changed,later]
+            def get_page(self,path,page,per_page=100):
+                return self.rows if "/actions/runs" in path else []
+        with tempfile.TemporaryDirectory() as root:
+            store = SQLiteShadowStore(Path(root)/"shadow.db")
+            try:
+                base = _workflow_run_envelope(repo,old,partition="development")
+                store.append(base)
+                with self.assertRaises(EvidenceCollision):
+                    store.append(_workflow_run_envelope(repo,changed,partition="development"))
+                source = Source()
+                first = collect_repository(repo,store,source,source_mode="activity_stream")
+                self.assertEqual(collection_exit_code(first),25)
+                self.assertEqual(first["appended"],2)
+                self.assertIsNone(store.get_cursor(f"github:{repo}:workflow_runs"))
+                self.assertIn(base,store.iter_envelopes())
+                self.assertEqual(first["streams"]["workflow_runs"]["representation_variants"]["durable_unresolved"],1)
+                self.assertEqual(store.count(),3)
+                again = collect_repository(repo,store,source,source_mode="activity_stream")
+                self.assertEqual(again["appended"],0)
+                source.rows = [old,later]  # disappearance is not adjudication
+                final = collect_repository(repo,store,source,source_mode="activity_stream")
+                self.assertEqual(collection_exit_code(final),25)
+                self.assertIsNone(store.get_cursor(f"github:{repo}:workflow_runs"))
+                self.assertEqual(store.count(),3)
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,9 @@ import time
 import urllib.request
 import urllib.error
 from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from .continuity import payload_digest
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -80,6 +83,45 @@ def collection_exit_code(result: dict[str, Any]) -> int:
     return FAILURE_EXIT[next(iter(codes))] if len(codes) == 1 else 26
 
 
+REPRESENTATION_TYPE = "github.source_representation_variant"
+# Only these nested context fields may change without changing the historical
+# issue-event or workflow-run assertion. Unknown/top-level differences fail closed.
+_ISSUE_CONTEXT_FIELDS = frozenset({
+    "title", "body", "state", "state_reason", "locked", "active_lock_reason",
+    "labels", "assignees", "assignee", "milestone", "comments", "updated_at",
+    "closed_at", "reactions", "draft", "issue_field_values", "type",
+})
+_PROFILE_FIELDS = frozenset({"avatar_url", "gravatar_id", "user_view_type"})
+
+
+def _stable_profile(value: Any) -> Any:
+    if not isinstance(value, dict) or type(value.get("id")) is not int:
+        return value
+    return {k: v for k, v in value.items() if k not in _PROFILE_FIELDS}
+
+
+def _event_or_run_projection(payload: dict[str, Any], typ: str) -> dict[str, Any]:
+    result = dict(payload)
+    for name in ("actor", "triggering_actor"):
+        if name in result:
+            result[name] = _stable_profile(result[name])
+    if typ == "github.issue_event":
+        issue = result.get("issue")
+        if (isinstance(issue, dict) and type(issue.get("id")) is int
+                and type(issue.get("number")) is int):
+            result["issue"] = {k: v for k, v in issue.items() if k not in _ISSUE_CONTEXT_FIELDS}
+    if typ == "github.workflow_run":
+        for name in ("repository", "head_repository"):
+            repo = result.get(name)
+            if (isinstance(repo, dict) and type(repo.get("id")) is int
+                    and isinstance(repo.get("full_name"), str) and repo["full_name"]):
+                stable = {k: v for k, v in repo.items() if k != "description"}
+                if "owner" in stable:
+                    stable["owner"] = _stable_profile(stable["owner"])
+                result[name] = stable
+    return result
+
+
 class SQLiteShadowStore:
     """Durable append-only E0 store plus resumable stream cursors."""
 
@@ -141,6 +183,70 @@ class SQLiteShadowStore:
         )
         self.db.commit()
         return True
+
+    def preserve_representation(self, envelope: dict[str, Any]) -> tuple[bool, str]:
+        """Retain a conflicting raw observation; never replace the original row.
+
+        This recovery policy is deliberately narrow: only the two observed C02
+        streams call it. A corrupted original or changed envelope identity is
+        not an admissible representation variation.
+        """
+        row = self.db.execute(
+            "SELECT digest,partition_name,source_type,source_ref,source_object_id,observed_at,payload_json "
+            "FROM evidence WHERE evidence_id=?", (envelope["evidence_id"],)
+        ).fetchone()
+        if row is None:
+            raise EvidenceCollision("original evidence unavailable")
+        old_digest, partition, typ, ref, oid, observed, raw = row
+        old = json.loads(raw)
+        new = envelope["payload"]
+        if (not isinstance(old, dict) or not isinstance(new, dict)
+                or payload_digest(old) != old_digest or payload_digest(new) != envelope["digest"]
+                or (partition, typ, ref, oid, observed) !=
+                tuple(envelope[k] for k in ("partition", "source_type", "source_ref",
+                                             "source_object_id", "observed_at"))
+                or typ not in {"github.issue_event", "github.workflow_run"}):
+            raise EvidenceCollision("original evidence identity or integrity mismatch")
+        if old_digest == envelope["digest"]:
+            return False, "identical"
+        classification = ("nested_context_only" if
+            payload_digest(_event_or_run_projection(old, typ)) ==
+            payload_digest(_event_or_run_projection(new, typ)) else "unresolved")
+        representation = {
+            "schema": "amos.github.representation-variant.v1",
+            "original_evidence_id": envelope["evidence_id"],
+            "original_digest": old_digest,
+            "original_source_type": typ,
+            "original_source_object_id": oid,
+            "source_reported_at": observed,
+            "representation_digest": envelope["digest"],
+            "classification": classification,
+            "acquisition_clock": "host_wall_observation_not_trusted_time",
+            "raw_representation": new,
+        }
+        variant_key = payload_digest([envelope["evidence_id"], envelope["digest"]])
+        variant = make_evidence_envelope(
+            evidence_id=f"github:representation-variant:v1:{variant_key}",
+            source_type=REPRESENTATION_TYPE, source_ref=ref,
+            source_object_id=f"{oid}@representation:{variant_key}",
+            observed_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+            payload=representation, partition=partition,
+        )
+        return self.append(variant), classification
+
+    def unresolved_representations(self, repo: str, typ: str, partition: str) -> int:
+        # A disappeared/reverted source response does not resolve a durable
+        # conflict. No resolution grant or history rewrite is introduced here.
+        count = 0
+        prefix = f"https://api.github.com/repos/{repo}/"
+        for ref, raw in self.db.execute(
+                "SELECT source_ref,payload_json FROM evidence WHERE source_type=? AND partition_name=?",
+                (REPRESENTATION_TYPE, partition)):
+            if str(ref).startswith(prefix):
+                item = json.loads(raw)
+                if item.get("original_source_type") == typ and item.get("classification") == "unresolved":
+                    count += 1
+        return count
 
     def count(self) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM evidence").fetchone()[0])
@@ -357,14 +463,27 @@ def collect_repository(
         appended = 0
         newest = cursor
         failure = None
+        variant_counts = {"nested_context_only": 0, "unresolved": 0}
+        variant_policy = (repo == "AIMETON/Choke_ring_antenna" and partition == "development"
+                          and name in {"issue_events", "workflow_runs"})
         try:
             for item in _iter_pages(client, path, max_pages=PAGE_BUDGET[name]):
                 candidate = _cursor_for(item, timestamp_field)
                 if not _after(cursor, item, timestamp_field):
                     continue
                 envelope = envelope_fn(repo, item, partition=partition)
-                if store.append(envelope):
-                    appended += 1
+                try:
+                    if store.append(envelope):
+                        appended += 1
+                except EvidenceCollision:
+                    if not variant_policy:
+                        raise
+                    inserted, classification = store.preserve_representation(envelope)
+                    appended += int(inserted)
+                    if classification in variant_counts:
+                        variant_counts[classification] += 1
+                    # Continue acquiring later observations; unresolved
+                    # conflicts still withhold the committed stream cursor.
                 if newest is None or candidate > newest:
                     newest = candidate
         except (PaginationBudgetExceeded, EvidenceCollision, urllib.error.URLError,
@@ -374,6 +493,12 @@ def collect_repository(
             # Do not publish a new high-water cursor for an incomplete pass.
             # Do not catch SQLite/storage failures here.
             failure = source_failure_code(exc)
+        unresolved = 0
+        if variant_policy:
+            typ = "github.issue_event" if name == "issue_events" else "github.workflow_run"
+            unresolved = store.unresolved_representations(repo, typ, partition)
+            if unresolved and failure is None:
+                failure = "immutable_evidence_collision"
         if failure is None and newest is not None:
             store.advance_cursor(stream_key, newest)
         committed = store.get_cursor(stream_key)
@@ -386,6 +511,10 @@ def collect_repository(
                 "object_id": committed.object_id,
             },
         }
+        if variant_policy:
+            entry["representation_variants"] = {
+                **variant_counts, "durable_unresolved": unresolved,
+            }
         if failure is not None:
             result["complete"] = False
             entry["failure_code"] = failure
