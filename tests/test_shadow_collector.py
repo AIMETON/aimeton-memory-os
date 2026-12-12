@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import urllib.error
+from unittest.mock import patch
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from aimeton_memory_os.collector import SQLiteShadowStore, collect_repository
+from aimeton_memory_os.collector import (SQLiteShadowStore, Cursor, PAGE_BUDGET,
+                                        collect_repository, collection_exit_code)
 
 
 class FakeClient:
@@ -292,6 +295,107 @@ class ShadowCollectorTest(unittest.TestCase):
             self.assertEqual(len(envelopes), 1)
             self.assertEqual(envelopes[0]["source_type"], "github.pull_snapshot")
             store.close()
+
+
+    def test_activity_pass_exceeds_old_ceiling_and_preserves_cursors(self):
+        stamp = "2026-12-12T12:00:00Z"
+        repo = "AIMETON/Choke_ring_antenna"
+
+        class LargeClient:
+            def __init__(self):
+                self.pages = {}
+            def get_page(self, path, page, per_page=100):
+                if "/issues/events" in path:
+                    stream, count = "issue_events", 2001
+                elif "/actions/runs" in path:
+                    stream, count = "workflow_runs", 14006
+                else:
+                    return []
+                self.pages[stream] = page
+                return [
+                    {"id": i, "created_at": stamp, "updated_at": stamp,
+                     "event": "closed", "status": "completed", "conclusion": "success"}
+                    for i in range((page-1)*per_page+1, min(page*per_page,count)+1)
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SQLiteShadowStore(Path(tmp) / "shadow.db")
+            try:
+                store.advance_cursor(f"github:{repo}:issue_events", Cursor(stamp, 2000))
+                store.advance_cursor(f"github:{repo}:workflow_runs", Cursor(stamp, 14005))
+                client = LargeClient()
+                result = collect_repository(repo, store, client, source_mode="activity_stream")
+                self.assertTrue(result["complete"])
+                self.assertEqual(collection_exit_code(result), 0)
+                self.assertEqual(client.pages, {"issue_events":21, "workflow_runs":141})
+                self.assertEqual(store.count(), 2)
+                self.assertEqual(store.get_cursor(f"github:{repo}:issue_events"), Cursor(stamp, 2001))
+                self.assertEqual(store.get_cursor(f"github:{repo}:workflow_runs"), Cursor(stamp, 14006))
+            finally:
+                store.close()
+
+    def test_partial_stream_does_not_advance_cursor_and_other_streams_continue(self):
+        stamp = "2026-12-12T12:00:00Z"
+        repo = "AIMETON/Choke_ring_antenna"
+
+        class Client:
+            def get_page(self, path, page, per_page=100):
+                if "/issues/events" in path:
+                    return [{"id": i, "created_at": stamp, "event":"closed"}
+                            for i in range((page-1)*100+1, min(page*100,201)+1)]
+                if "/actions/runs" in path and page == 1:
+                    return [{"id": 1000, "created_at":stamp, "updated_at":stamp,
+                             "status":"completed", "conclusion":"success"}]
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SQLiteShadowStore(Path(tmp) / "shadow.db")
+            try:
+                key = f"github:{repo}:issue_events"
+                store.advance_cursor(key, Cursor(stamp, 0))
+                with patch.dict(PAGE_BUDGET, {"issue_events": 2}):
+                    first = collect_repository(repo, store, Client(), source_mode="activity_stream")
+                self.assertFalse(first["complete"])
+                self.assertEqual(collection_exit_code(first), 20)
+                self.assertEqual(first["streams"]["issue_events"]["failure_code"], "pagination_budget")
+                self.assertEqual(first["streams"]["issue_events"]["appended"], 200)
+                self.assertEqual(store.get_cursor(key), Cursor(stamp, 0))
+                self.assertEqual(first["streams"]["workflow_runs"]["status"], "complete")
+                self.assertEqual(store.count(), 201)
+                second = collect_repository(repo, store, Client(), source_mode="activity_stream")
+                self.assertTrue(second["complete"])
+                self.assertEqual(second["appended"], 1)
+                self.assertEqual(store.count(), 202)
+                self.assertEqual(store.get_cursor(key), Cursor(stamp, 201))
+            finally:
+                store.close()
+
+    def test_http_failure_classified_without_disclosing_error_and_does_not_stop_other_streams(self):
+        stamp = "2026-12-12T12:00:00Z"
+        repo = "AIMETON/Choke_ring_antenna"
+
+        class Client:
+            def get_page(self, path, page, per_page=100):
+                if "/issues/comments" in path:
+                    raise urllib.error.HTTPError("https://example.invalid/private", 403,
+                                                  "private-error", {}, None)
+                if "/issues/events" in path and page == 1:
+                    return [{"id": 2, "created_at":stamp, "event":"closed"}]
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SQLiteShadowStore(Path(tmp) / "shadow.db")
+            try:
+                result = collect_repository(repo, store, Client(), source_mode="activity_stream")
+                self.assertFalse(result["complete"])
+                self.assertEqual(collection_exit_code(result), 21)
+                self.assertEqual(result["streams"]["issue_comments"]["failure_code"], "source_http_401_403_404")
+                self.assertNotIn("private", str(result))
+                self.assertIsNone(store.get_cursor(f"github:{repo}:issue_comments_complete_v1"))
+                self.assertEqual(store.count(), 1)
+                self.assertEqual(result["streams"]["issue_events"]["status"], "complete")
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":
