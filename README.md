@@ -156,6 +156,38 @@ The GET-only client retries the identical page after `IncompleteRead`, `RemoteDi
 
 Tests inject interrupted reads before JSON parsing, successful same-page retry, repeated failure after a previously durable page, independent stream progress, total retry cap and no HTTP denial retry. This is a bounded recovery change, not a proof of live source completeness, upstream reliability or a scalable substitute for incremental reconciliation.
 
+### W2 source representation identity — 2026-12-12
+
+Infrastructure 49007264033/job150737687310 observed C02 stream reports:
+issue events and workflow runs incomplete with immutable-evidence collision
+(exit 25); pull snapshots and comments complete; five transport retries.
+The exact differing fields were not observed in the sanitized report.
+
+Separate the historical source object/version assertion from later raw
+representations. In the two affected C02 development streams only, preserve
+a different payload in the existing E0 store as a digest-addressed
+`github.source_representation_variant`, with original ID/digest, full raw
+representation, source-reported timestamp and explicit host-wall acquisition
+clock. Never modify previous E0, IDs, derived trace bytes, or causal authority.
+The existing strict append invariant remains. The new type is not an event
+or workflow result; context labels it representation-only.
+
+Only the explicitly enumerated nested issue context fields, actor profile
+fields and repository description/profile metadata may be treated as
+nested-context-only when every other field and original envelope identity
+match. This is a conservative representation policy, not proof of the actual
+historical difference. Changes in status, conclusion, identity or unknown
+fields remain unresolved. Preserve them and continue collecting independent
+observations, but hold the stream cursor and nonzero acceptance even if
+the conflicting source response later disappears. No automatic adjudication
+or overwrite. Future explicit owner resolution is required for such conflicts.
+No new database or ACL, source scope, network retry budget or paid calls.
+
+Tests verify old evidence and trace bytes, distinct representations, replay,
+context marking, unresolved conflict persistence, and later-item collection.
+Live exact-source acceptance remains separate; incremental reconciliation
+is still needed under #30/#36.
+
 ## G3/G4 External Audit Gateway — bounded pilot
 
 As of 2026-11-01, synthetic-only G3 staging is available at

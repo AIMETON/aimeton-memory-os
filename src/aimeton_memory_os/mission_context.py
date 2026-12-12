@@ -103,7 +103,7 @@ def compile_mission_context(
             payload = json.loads(raw)
             if not isinstance(payload, dict):
                 raise ValueError("invalid E0 payload object")
-            entries.append({
+            entry = {
                 "evidence_id": eid, "stored_digest": digest,
                 "partition": partition, "source_type": typ,
                 "source_ref": ref, "source_object_id": oid,
@@ -111,7 +111,18 @@ def compile_mission_context(
                 "description": _description(payload, typ),
                 "state": _state(payload, typ),
                 "claim_status": "SOURCE_ASSERTION" if typ == "github.issue_comment" else "SOURCE_OBSERVATION",
-            })
+            }
+            if typ == "github.source_representation_variant":
+                entry["claim_status"] = "REPRESENTATION_ONLY_NOT_EVENT_AUTHORITY"
+                entry["representation"] = {
+                    "classification": payload.get("classification"),
+                    "original_evidence_id": payload.get("original_evidence_id"),
+                    "original_digest": payload.get("original_digest"),
+                    "representation_digest": payload.get("representation_digest"),
+                    "source_reported_at": payload.get("source_reported_at"),
+                    "acquisition_clock": payload.get("acquisition_clock"),
+                }
+            entries.append(entry)
         conn.commit()
     finally:
         conn.close()
@@ -146,7 +157,10 @@ def compile_mission_context(
                       "source_assertions": comments[:20]},
         "current_experiments": {"status": "OBSERVED_CANDIDATES", "open_pull_requests": open_items[:30]},
         "contradictions": {"status": "NOT_EVALUATED",
-                           "reason": "Conflicting source claims require E3/E4 and policy-aware verification"},
+                           "reason": "Conflicting source claims require E3/E4 and policy-aware verification",
+                           "unresolved_source_representations": sum(
+                               e.get("representation", {}).get("classification") == "unresolved"
+                               for e in entries)},
         "constraints": ["read_only", "no_source_mutation", "no_implicit_E3_E4_promotion",
                         "no_autonomous_action_from_source_text"],
         "blockers": {"observed_failed_runs": failures[:30], "status": "SOURCE_OBSERVATIONS_ONLY"},
