@@ -148,6 +148,14 @@ Fixture CI verifies >2000 events and >14000 runs, partial pass recovery
 without duplicate E0, and continued independent streams. Actual deployment
 and server receipt remain separate.
 
+### W2 interrupted HTTP response recovery — 2026-12-12
+
+Infrastructure [49005605574/job150732348956](https://github.com/AIMETON/aimeton-infrastructure/actions/runs/49005605574/job/150732348956) at 17:44:40 UTC observed the exact installed #58 CLI blob and a current-unit C02 intake exception hint `http_incomplete_read` in the preceding-stage-bounded journal window. AMOS intake and derivation succeeded; 26858 stored E0 matched their envelope traces individually (zero missing/invalid/filename collisions). The transport interruption is observed; the upstream cause is not independently established.
+
+The GET-only client retries the identical page after `IncompleteRead`, `RemoteDisconnected`, connection reset or timeout, discarding the partial body. At most three attempts per page and six additional attempts per client/collection, with short bounded backoff. HTTP 401/403/404 and other HTTP status failures are not retried. Exhausted/nonretryable HTTP protocol exceptions are classified as transport failure (exit 23), the incomplete stream's cursor remains unchanged and independent streams continue. The CLI reports a sanitized retry count. No credential, source scope, E0 history, trace or acceptance policy change.
+
+Tests inject interrupted reads before JSON parsing, successful same-page retry, repeated failure after a previously durable page, independent stream progress, total retry cap and no HTTP denial retry. This is a bounded recovery change, not a proof of live source completeness, upstream reliability or a scalable substitute for incremental reconciliation.
+
 ## G3/G4 External Audit Gateway — bounded pilot
 
 As of 2026-11-01, synthetic-only G3 staging is available at

@@ -6,9 +6,11 @@ Copyright (c) 2026 AIMETON Project
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sqlite3
+import time
 import urllib.request
 import urllib.error
 from dataclasses import dataclass
@@ -41,6 +43,13 @@ PAGE_BUDGET = {
     "issue_events": 64,
     "workflow_runs": 192,
 }
+# Retry only interrupted idempotent GETs. Bound both a page and the whole
+# collection client so a failing source cannot create an unbounded retry loop.
+MAX_PAGE_ATTEMPTS = 3
+MAX_COLLECTION_RETRIES = 6
+RETRYABLE_READ_ERRORS = (http.client.IncompleteRead, http.client.RemoteDisconnected,
+                         ConnectionResetError, TimeoutError)
+
 FAILURE_EXIT = {
     "pagination_budget": 20,
     "source_http_401_403_404": 21,
@@ -58,7 +67,7 @@ def source_failure_code(exc: Exception) -> str:
         return "immutable_evidence_collision"
     if isinstance(exc, urllib.error.HTTPError):
         return "source_http_401_403_404" if exc.code in (401, 403, 404) else "source_http_error"
-    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+    if isinstance(exc, (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)):
         return "source_transport_error"
     return "source_contract_error"
 
@@ -195,6 +204,7 @@ class GitHubReadOnlyClient:
     def __init__(self, token: str | None = None, api_base: str = "https://api.github.com") -> None:
         self.token = token or os.environ.get("GH_TOKEN")
         self.api_base = api_base.rstrip("/")
+        self.retries_used = 0
 
     def get_page(self, path: str, page: int, per_page: int = 100) -> list[dict[str, Any]]:
         sep = "&" if "?" in path else "?"
@@ -206,8 +216,20 @@ class GitHubReadOnlyClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        for attempt in range(MAX_PAGE_ATTEMPTS):
+            try:
+                # A partially received body is never decoded or appended.
+                # Reissue exactly the same GET, without changing its page.
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    raw = response.read()
+                break
+            except RETRYABLE_READ_ERRORS:
+                if (attempt + 1 >= MAX_PAGE_ATTEMPTS
+                        or self.retries_used >= MAX_COLLECTION_RETRIES):
+                    raise
+                self.retries_used += 1
+                time.sleep(0.25 * (2 ** attempt))
+        payload = json.loads(raw.decode("utf-8"))
         if "/actions/runs" in path and isinstance(payload, dict):
             payload = payload.get("workflow_runs")
         if not isinstance(payload, list):
@@ -346,7 +368,8 @@ def collect_repository(
                 if newest is None or candidate > newest:
                     newest = candidate
         except (PaginationBudgetExceeded, EvidenceCollision, urllib.error.URLError,
-                TimeoutError, ConnectionError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                http.client.HTTPException, TimeoutError, ConnectionError, ValueError,
+                KeyError, TypeError, AttributeError) as exc:
             # Partial E0 writes remain immutable and are deduplicated on retry.
             # Do not publish a new high-water cursor for an incomplete pass.
             # Do not catch SQLite/storage failures here.

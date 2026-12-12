@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import http.client
+import json
 import tempfile
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 import sys
 
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from aimeton_memory_os.collector import (SQLiteShadowStore, Cursor, PAGE_BUDGET,
+                                        GitHubReadOnlyClient, MAX_COLLECTION_RETRIES,
                                         collect_repository, collection_exit_code)
 
 
@@ -396,6 +399,98 @@ class ShadowCollectorTest(unittest.TestCase):
                 self.assertEqual(result["streams"]["issue_events"]["status"], "complete")
             finally:
                 store.close()
+
+
+    @staticmethod
+    def _response(value):
+        response = MagicMock()
+        if isinstance(value, Exception):
+            response.__enter__.return_value.read.side_effect = value
+        else:
+            response.__enter__.return_value.read.return_value = json.dumps(value).encode("utf-8")
+        return response
+
+    def test_interrupted_page_retried_exactly_without_using_partial_bytes(self):
+        client = GitHubReadOnlyClient(token="fixture-token")
+        partial = self._response(http.client.IncompleteRead(b'[{"private":', 50))
+        complete = self._response([{"id": 8}])
+        with patch("urllib.request.urlopen", side_effect=[partial, complete]) as opened, patch(
+            "aimeton_memory_os.collector.time.sleep"
+        ) as sleep:
+            items = client.get_page("/repos/AIMETON/fixture/issues/events", 21)
+        self.assertEqual(items, [{"id":8}])
+        self.assertEqual(opened.call_count, 2)
+        requests = [call.args[0] for call in opened.call_args_list]
+        self.assertIs(requests[0], requests[1])
+        self.assertEqual(requests[0].get_method(), "GET")
+        self.assertIn("page=21", requests[0].full_url)
+        self.assertEqual(client.retries_used, 1)
+        self.assertEqual(sleep.call_count, 1)
+        partial.__exit__.assert_called_once()
+        complete.__exit__.assert_called_once()
+
+    def test_exhausted_http_read_holds_cursor_and_continues_other_streams(self):
+        stamp = "2026-12-12T12:00:00Z"
+        repo = "AIMETON/Choke_ring_antenna"
+        client = GitHubReadOnlyClient(token="fixture-token")
+        page_one = [{"id":i, "created_at":stamp, "event":"closed"}
+                    for i in range(1,101)]
+        attempts = []
+        def open_page(request, timeout):
+            url = request.full_url
+            if "/issues/events" in url:
+                if url.endswith("page=1"):
+                    return self._response(page_one)
+                attempts.append(url)
+                return self._response(http.client.IncompleteRead(b"private-incomplete", 100))
+            if "/actions/runs" in url:
+                return self._response({"workflow_runs":[{"id":200,
+                    "created_at":stamp, "updated_at":stamp, "status":"completed",
+                    "conclusion":"success"}]})
+            return self._response([])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SQLiteShadowStore(Path(tmp) / "shadow.db")
+            try:
+                key = f"github:{repo}:issue_events"
+                store.advance_cursor(key, Cursor(stamp,0))
+                with patch("urllib.request.urlopen", side_effect=open_page), patch(
+                    "aimeton_memory_os.collector.time.sleep"
+                ):
+                    result = collect_repository(repo,store,client,source_mode="activity_stream")
+                self.assertEqual(len(attempts),3)
+                self.assertEqual(len(set(attempts)),1)
+                self.assertEqual(client.retries_used,2)
+                self.assertEqual(collection_exit_code(result),23)
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["streams"]["issue_events"]["failure_code"],"source_transport_error")
+                self.assertEqual(store.get_cursor(key), Cursor(stamp,0))
+                self.assertEqual(result["streams"]["workflow_runs"]["status"],"complete")
+                self.assertEqual(store.count(),101)
+                self.assertNotIn("private-incomplete",str(result))
+            finally:
+                store.close()
+
+    def test_retry_budget_and_http_denial_do_not_loop(self):
+        client = GitHubReadOnlyClient(token="fixture-token")
+        with patch("urllib.request.urlopen", side_effect=lambda *a, **k:
+                   self._response(http.client.IncompleteRead(b"partial",1))) as opened, patch(
+            "aimeton_memory_os.collector.time.sleep"
+        ):
+            for page in range(1, 5):
+                with self.assertRaises(http.client.IncompleteRead):
+                    client.get_page("/repos/AIMETON/fixture/issues/events",page)
+            self.assertEqual(client.retries_used,MAX_COLLECTION_RETRIES)
+            self.assertEqual(opened.call_count,4+MAX_COLLECTION_RETRIES)
+        fresh = GitHubReadOnlyClient(token="fixture-token")
+        error = urllib.error.HTTPError("https://example.invalid",403,"denied",{},None)
+        with patch("urllib.request.urlopen",side_effect=error) as opened, patch(
+            "aimeton_memory_os.collector.time.sleep"
+        ) as sleep:
+            with self.assertRaises(urllib.error.HTTPError):
+                fresh.get_page("/repos/AIMETON/fixture/issues/events",1)
+            opened.assert_called_once()
+            sleep.assert_not_called()
+            self.assertEqual(fresh.retries_used,0)
 
 
 if __name__ == "__main__":
