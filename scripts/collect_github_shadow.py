@@ -26,17 +26,19 @@ def main() -> int:
                         choices=["issue_events_plus_comments","versioned_pull_snapshots_plus_comments","versioned_pull_snapshots","activity_stream"])
     args = parser.parse_args()
 
+    client = GitHubReadOnlyClient()
     store = SQLiteShadowStore(args.db)
     try:
         result = collect_repository(
             args.repo,
             store,
-            GitHubReadOnlyClient(),
+            client,
             partition=args.partition,
             source_mode=args.source_mode,
         )
     finally:
         store.close()
+    result["transport_retries"] = client.retries_used
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return collection_exit_code(result)
 
