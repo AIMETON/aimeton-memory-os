@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import urllib.request
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,6 +22,53 @@ from .ldc import make_evidence_envelope
 class Cursor:
     observed_at: str
     object_id: int
+
+
+class EvidenceCollision(ValueError):
+    """Existing immutable ID conflicts with the newly observed payload."""
+
+
+class PaginationBudgetExceeded(RuntimeError):
+    """The source pass is incomplete; its cursor must not advance."""
+
+
+# Bounded recovery profile for the observed repository sizes, not an API
+# completeness claim or a permanent architecture ceiling. Each stream has
+# its own request budget and failure boundary.
+PAGE_BUDGET = {
+    "pull_snapshots": 32,
+    "issue_comments": 32,
+    "issue_events": 64,
+    "workflow_runs": 192,
+}
+FAILURE_EXIT = {
+    "pagination_budget": 20,
+    "source_http_401_403_404": 21,
+    "source_http_error": 22,
+    "source_transport_error": 23,
+    "source_contract_error": 24,
+    "immutable_evidence_collision": 25,
+}
+
+
+def source_failure_code(exc: Exception) -> str:
+    if isinstance(exc, PaginationBudgetExceeded):
+        return "pagination_budget"
+    if isinstance(exc, EvidenceCollision):
+        return "immutable_evidence_collision"
+    if isinstance(exc, urllib.error.HTTPError):
+        return "source_http_401_403_404" if exc.code in (401, 403, 404) else "source_http_error"
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return "source_transport_error"
+    return "source_contract_error"
+
+
+def collection_exit_code(result: dict[str, Any]) -> int:
+    if result["complete"]:
+        return 0
+    codes = {entry["failure_code"] for entry in result["streams"].values()
+             if entry["status"] == "incomplete"}
+    return FAILURE_EXIT[next(iter(codes))] if len(codes) == 1 else 26
 
 
 class SQLiteShadowStore:
@@ -62,7 +110,7 @@ class SQLiteShadowStore:
         ).fetchone()
         if row:
             if row[0] != envelope["digest"]:
-                raise ValueError(f"immutable evidence collision: {envelope['evidence_id']}")
+                raise EvidenceCollision(f"immutable evidence collision: {envelope['evidence_id']}")
             return False
         self.db.execute(
             """
@@ -174,7 +222,7 @@ def _iter_pages(client: Any, path: str, *, max_pages: int = 20) -> Iterable[dict
             yield item
         if len(items) < 100:
             return
-    raise RuntimeError(f"pagination limit reached for {path}")
+    raise PaginationBudgetExceeded("source pagination budget exhausted")
 
 
 def _cursor_for(item: dict[str, Any], timestamp_field: str = "created_at") -> Cursor:
@@ -275,6 +323,7 @@ def collect_repository(
         "source_mode": source_mode,
         "streams": {},
         "appended": 0,
+        "complete": True,
     }
     for name, path, envelope_fn, timestamp_field in streams:
         # A legacy private comment cursor may reflect partial token visibility.
@@ -285,23 +334,38 @@ def collect_repository(
         cursor = store.get_cursor(stream_key)
         appended = 0
         newest = cursor
-        for item in _iter_pages(client, path):
-            candidate = _cursor_for(item, timestamp_field)
-            if not _after(cursor, item, timestamp_field):
-                continue
-            envelope = envelope_fn(repo, item, partition=partition)
-            if store.append(envelope):
-                appended += 1
-            if newest is None or candidate > newest:
-                newest = candidate
-        if newest is not None:
+        failure = None
+        try:
+            for item in _iter_pages(client, path, max_pages=PAGE_BUDGET[name]):
+                candidate = _cursor_for(item, timestamp_field)
+                if not _after(cursor, item, timestamp_field):
+                    continue
+                envelope = envelope_fn(repo, item, partition=partition)
+                if store.append(envelope):
+                    appended += 1
+                if newest is None or candidate > newest:
+                    newest = candidate
+        except (PaginationBudgetExceeded, EvidenceCollision, urllib.error.URLError,
+                TimeoutError, ConnectionError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            # Partial E0 writes remain immutable and are deduplicated on retry.
+            # Do not publish a new high-water cursor for an incomplete pass.
+            # Do not catch SQLite/storage failures here.
+            failure = source_failure_code(exc)
+        if failure is None and newest is not None:
             store.advance_cursor(stream_key, newest)
-        result["streams"][name] = {
+        committed = store.get_cursor(stream_key)
+        entry = {
             "appended": appended,
-            "cursor": None if newest is None else {
-                "observed_at": newest.observed_at,
-                "object_id": newest.object_id,
+            "status": "complete" if failure is None else "incomplete",
+            "page_budget": PAGE_BUDGET[name],
+            "cursor": None if committed is None else {
+                "observed_at": committed.observed_at,
+                "object_id": committed.object_id,
             },
         }
+        if failure is not None:
+            result["complete"] = False
+            entry["failure_code"] = failure
+        result["streams"][name] = entry
         result["appended"] += appended
     return result
