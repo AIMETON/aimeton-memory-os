@@ -43,7 +43,7 @@ PAGE_BUDGET = {
 }
 FAILURE_EXIT = {
     "pagination_budget": 20,
-    "source_access_denied": 21,
+    "source_http_401_403_404": 21,
     "source_http_error": 22,
     "source_transport_error": 23,
     "source_contract_error": 24,
@@ -57,7 +57,7 @@ def source_failure_code(exc: Exception) -> str:
     if isinstance(exc, EvidenceCollision):
         return "immutable_evidence_collision"
     if isinstance(exc, urllib.error.HTTPError):
-        return "source_access_denied" if exc.code in (401, 403, 404) else "source_http_error"
+        return "source_http_401_403_404" if exc.code in (401, 403, 404) else "source_http_error"
     if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
         return "source_transport_error"
     return "source_contract_error"
