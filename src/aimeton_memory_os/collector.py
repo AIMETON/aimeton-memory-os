@@ -14,7 +14,7 @@ import time
 import urllib.request
 import urllib.error
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .continuity import payload_digest
 from pathlib import Path
@@ -313,12 +313,21 @@ class GitHubReadOnlyClient:
         self.retries_used = 0
 
     def get_page(self, path: str, page: int, per_page: int = 100) -> list[dict[str, Any]]:
+        items, _ = self.read_page(path, page, per_page, None)
+        if items is None:
+            raise ValueError("unexpected unconditional 304")
+        return items
+
+    def read_page(self, path: str, page: int, per_page: int,
+                  etag: str | None) -> tuple[list[dict[str, Any]] | None, str | None]:
         sep = "&" if "?" in path else "?"
         url = f"{self.api_base}{path}{sep}per_page={per_page}&page={page}"
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "AIMETON-AMOS-Shadow-Collector",
         }
+        if etag:
+            headers["If-None-Match"] = etag
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(url, headers=headers, method="GET")
@@ -328,7 +337,13 @@ class GitHubReadOnlyClient:
                 # Reissue exactly the same GET, without changing its page.
                 with urllib.request.urlopen(request, timeout=30) as response:
                     raw = response.read()
+                    validator = response.headers.get("ETag")
                 break
+            except urllib.error.HTTPError as error:
+                if error.code != 304 or not etag:
+                    raise
+                error.close()
+                return None, etag
             except RETRYABLE_READ_ERRORS:
                 if (attempt + 1 >= MAX_PAGE_ATTEMPTS
                         or self.retries_used >= MAX_COLLECTION_RETRIES):
@@ -340,7 +355,39 @@ class GitHubReadOnlyClient:
             payload = payload.get("workflow_runs")
         if not isinstance(payload, list):
             raise ValueError(f"expected GitHub list response for {path}")
-        return payload
+        return payload, validator if isinstance(validator, str) else None
+
+
+def _conditional_pages(client: GitHubReadOnlyClient, path: str, store: SQLiteShadowStore,
+                       field: str, budget: int, cursor: Cursor | None) -> Iterable[dict[str, Any] | Cursor]:
+    """Reuse only fully consumed pages under the same committed lower bound."""
+    db = store.db
+    db.execute("""CREATE TABLE IF NOT EXISTS github_page_checks_v1 (
+        page_key TEXT PRIMARY KEY, lower_bound TEXT NOT NULL, etag TEXT NOT NULL,
+        high_time TEXT NOT NULL, high_id INTEGER NOT NULL)""")
+    bound = json.dumps([cursor.observed_at, cursor.object_id] if cursor else None)
+    for page in range(1, budget + 1):
+        key = json.dumps([client.api_base, path, field, page, 100, "development"])
+        saved = db.execute(
+            "SELECT etag,high_time,high_id FROM github_page_checks_v1 WHERE page_key=? AND lower_bound=?",
+            (key, bound)).fetchone()
+        items, etag = client.read_page(path, page, 100, saved[0] if saved else None)
+        if items is None:
+            if not saved:
+                raise ValueError("missing page validator")
+            yield Cursor(saved[1], saved[2])
+            continue
+        yield from items
+        # The consumer has persisted every eligible observation. A failure
+        # midway through a page must never checkpoint its unread suffix.
+        if len(items) < 100:
+            return
+        if etag and len(items) == 100:
+            high = max(_cursor_for(item, field) for item in items)
+            with db:
+                db.execute("INSERT OR REPLACE INTO github_page_checks_v1 VALUES (?,?,?,?,?)",
+                           (key, bound, etag, high.observed_at, high.object_id))
+    raise PaginationBudgetExceeded("source pagination budget exhausted")
 
 
 def _iter_pages(client: Any, path: str, *, max_pages: int = 20) -> Iterable[dict[str, Any]]:
@@ -461,13 +508,30 @@ def collect_repository(
         stream_key = f"github:{repo}:{cursor_name}"
         cursor = store.get_cursor(stream_key)
         appended = 0
+        # GitHub filters by last update. A new comment cannot be updated
+        # before creation. Include ties and keep the original ID gate.
+        if (name == "issue_comments" and source_mode == "activity_stream" and cursor
+                and type(client) is GitHubReadOnlyClient and cursor.observed_at.endswith("Z")):
+            try:
+                start = datetime.fromisoformat(cursor.observed_at[:-1]) - timedelta(seconds=1)
+            except (ValueError, OverflowError):
+                pass  # legacy cursor: retain unfiltered traversal
+            else:
+                path += "&since=" + start.isoformat(timespec="seconds") + "Z"
         newest = cursor
         failure = None
         variant_counts = {"nested_context_only": 0, "unresolved": 0}
         variant_policy = (repo == "AIMETON/Choke_ring_antenna" and partition == "development"
                           and name in {"issue_events", "workflow_runs"})
         try:
-            for item in _iter_pages(client, path, max_pages=PAGE_BUDGET[name]):
+            pages = (_conditional_pages(client, path, store, timestamp_field, PAGE_BUDGET[name], cursor)
+                     if variant_policy and type(client) is GitHubReadOnlyClient
+                     else _iter_pages(client, path, max_pages=PAGE_BUDGET[name]))
+            for item in pages:
+                if isinstance(item, Cursor):
+                    if newest is None or item > newest:
+                        newest = item
+                    continue
                 candidate = _cursor_for(item, timestamp_field)
                 if not _after(cursor, item, timestamp_field):
                     continue

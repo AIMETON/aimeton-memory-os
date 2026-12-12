@@ -578,5 +578,64 @@ class ShadowCollectorTest(unittest.TestCase):
                 store.close()
 
 
+    def test_conditional_recovery_keeps_page_high_and_comment_ties(self):
+        repo = "AIMETON/Choke_ring_antenna"
+        stamp = "2026-12-01T10:00:00Z"
+        runs = [{"id": i, "updated_at": stamp} for i in range(1, 101)]
+        requests = []
+
+        def fetch(request, timeout):
+            url = request.full_url
+            if "/issues/comments" in url:
+                if requests:
+                    self.assertIn("&since=2026-12-01T09:59:59Z", url)
+                return self._response([{"id": 2 if requests else 1, "created_at": stamp}])
+            if "/actions/runs" not in url:
+                return self._response([])
+            requests.append(request.get_header("If-none-match"))
+            if len(requests) == 1:
+                result = self._response({"workflow_runs": runs})
+                result.__enter__.return_value.headers = {"ETag": '"abc"'}
+                return result
+            if len(requests) == 2:
+                raise urllib.error.URLError("disconnected")
+            if len(requests) == 3:
+                raise urllib.error.HTTPError(url, 304, "unchanged", {}, None)
+            return self._response({"workflow_runs": []})
+
+        with tempfile.TemporaryDirectory() as tmp, patch("urllib.request.urlopen", side_effect=fetch):
+            key = f"github:{repo}:workflow_runs"
+            for attempt in range(2):
+                store = SQLiteShadowStore(Path(tmp) / "shadow.db")
+                try:
+                    result = collect_repository(repo, store, GitHubReadOnlyClient("fixture"),
+                                                source_mode="activity_stream")
+                    self.assertEqual(result["complete"], bool(attempt))
+                    self.assertEqual(store.get_cursor(key), Cursor(stamp, 100) if attempt else None)
+                    self.assertEqual(store.count(), 101 + attempt)
+                finally:
+                    store.close()
+            self.assertEqual(requests, [None, None, '"abc"', None])
+
+    def test_malformed_page_cannot_install_validator(self):
+        def fetch(request, timeout):
+            if "/issues/events" not in request.full_url:
+                return self._response([])
+            self.assertIsNone(request.get_header("If-none-match"))
+            result = self._response([{"id": 1, "created_at": "2026-01-01T00:00:00Z"}] + [{}] * 99)
+            result.__enter__.return_value.headers = {"ETag": '"broken"'}
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp, patch("urllib.request.urlopen", side_effect=fetch):
+            store = SQLiteShadowStore(Path(tmp) / "shadow.db")
+            try:
+                for _ in range(2):
+                    result = collect_repository("AIMETON/Choke_ring_antenna", store,
+                                                GitHubReadOnlyClient("fixture"), source_mode="activity_stream")
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(store.count(), 1)
+            finally:
+                store.close()
+
 if __name__ == "__main__":
     unittest.main()
