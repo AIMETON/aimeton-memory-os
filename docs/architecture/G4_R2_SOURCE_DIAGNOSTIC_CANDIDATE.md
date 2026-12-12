@@ -77,3 +77,28 @@ Next: exact-SHA fixture CI; owner-approved existing local read embedding
 (if one exists), source diagnostics and exact marker receipt; then separate
 Observer authorization verification. If absent, report the exact missing
 authority/route, no grant or live mutation under this work order.
+
+
+## Reassessment 2026-12-12 — current W2 recovery
+
+Infrastructure run 48985848435 established stable E0/checkpoint [25218,25218],
+25370 traces, successful AMOS intake and derivation, failed C02 intake.
+Prior immutable envelope mismatch and source-owner read failure were not
+reproduced. AMOS #58 fixed bounded source-pass capacity and stream isolation;
+merged main 73782c0f0c3888cccbf7404a2c5e5cf564c341b1. Its controlled apply
+run 48994699616 is in progress, not accepted yet.
+
+Retain this diagnostic as a distinct product-side per-ID coverage and raw
+marker verification candidate, not another envelope compiler replay or
+a grant. Bound the observed E0 row and file counts; a limit withholds
+the receipt, never establishes readiness. Check the opened trace identity
+against the observed inventory and after reading. The prior global
+aggregate gate is still not an individual coverage proof.
+
+Next: qualify the refreshed fixture at exact head, then coordinate a
+single bounded read-only source-owner invocation through the existing
+Infrastructure #822 readback (no parallel collector, new route or raw E0
+grant). Do not merge/apply this draft solely to eliminate an open PR.
+The actual post-#58 source verdict and a reviewed embedding determine
+the next action; Observer role/mandate and context/feedback integration
+remain separate.

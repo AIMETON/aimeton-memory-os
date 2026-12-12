@@ -114,6 +114,40 @@ Historical C02 events without a trustworthy exact link remain UNRESOLVED.
 Mission-state reconstruction and incremental affected-event processing remain
 open [in Issue #36](https://github.com/AIMETON/aimeton-memory-os/issues/36).
 
+### W2 source recovery — 2026-12-12
+
+Live Infrastructure run [48985848435/job150669007496](https://github.com/AIMETON/aimeton-infrastructure/actions/runs/48985848435/job/150669007496):
+installed AMOS e1f4e424, E0 and checkpoint [25218,25218], 25370 traces.
+AMOS intake and derivation succeeded, C02 intake exited 1. Independent
+connected GitHub view returns a C02 issue event at offset 2001 and 14006
+workflow runs (offset 14001 also accessible). The installed collector
+always stops after 20 pages of 100 objects even when the committed cursor
+already covers the old history. This definite capacity defect is a strong
+candidate for the remaining C02 failure; its actual terminal exception
+under the service credential has not yet been established.
+
+Candidate repair: separate bounded source-pass budgets (pull snapshots 32,
+comments 32, events 64, workflow runs 192 pages) sized for observed corpus
+rather than the old universal 20. Continue other independent streams after
+a source error; never advance the failed stream's cursor on incomplete
+pagination, retain immutable partial E0 for idempotent retry, preserve
+nonzero CLI exit and fixed failure categories (20 pagination; 21 HTTP
+401/403/404, not proof of missing permissions; 22 other HTTP; 23
+transport; 24 source contract; 25 immutable ID collision; 26 mixed).
+SQLite failures still propagate. No scope/credential changes and no
+weakening source or trace acceptance.
+
+This is a bounded recovery profile, not a scalable final ingestion strategy
+or proof of cross-page snapshot consistency. Full-history polling can
+consume hundreds of GETs per cycle; measure request count/time/rate limit
+after a qualified release and replace repeated full scans with governed
+incremental/windowed reconciliation and existing signed event ingress
+(#30, #36). Do not increase bounds blindly, silently advance incomplete
+cursors or infer complete history from GitHub total_count alone.
+Fixture CI verifies >2000 events and >14000 runs, partial pass recovery
+without duplicate E0, and continued independent streams. Actual deployment
+and server receipt remain separate.
+
 ## G3/G4 External Audit Gateway — bounded pilot
 
 As of 2026-11-01, synthetic-only G3 staging is available at

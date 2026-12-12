@@ -19,6 +19,12 @@ MARKER_REF = "https://api.github.com/repos/AIMETON/aimeton-memory-os/issues/comm
 MARKER_ISSUE = "https://api.github.com/repos/AIMETON/aimeton-memory-os/issues/20"
 MARKER_TIME = "2026-10-30T14:43:42Z"
 MAX_TRACE_BYTES = 2 * 1024 * 1024
+MAX_EVIDENCE_ROWS = 100_000
+MAX_INVENTORY_FILES = 200_000
+
+
+class DiagnosticBoundExceeded(ValueError):
+    pass
 
 
 def _watermark(conn):
@@ -31,8 +37,10 @@ def _inventory(root):
     # Include the checkpoint in stability detection, but not trace counts.
     result = {}
     for path in root.glob("*.json"):
+        if len(result) >= MAX_INVENTORY_FILES:
+            raise DiagnosticBoundExceeded("inventory_bound")
         s = path.lstat()
-        result[path.name] = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_mode)
+        result[path.name] = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_mode, s.st_dev)
     return result
 
 
@@ -49,9 +57,13 @@ def _trace_matches(path, meta, evidence_id, digest):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
             s = os.fstat(f.fileno())
-            if not stat.S_ISREG(s.st_mode):
+            def identity(info):
+                return (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_dev)
+            if not stat.S_ISREG(s.st_mode) or identity(s) != meta:
                 return False
             data = f.read(MAX_TRACE_BYTES + 1)
+            if identity(os.fstat(f.fileno())) != meta:
+                return False
         if len(data) > MAX_TRACE_BYTES:
             return False
         obj = json.loads(data)
@@ -106,6 +118,8 @@ def inspect_source_candidate(db_path, traces_path):
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
             before = _watermark(conn)
+            if before[0] > MAX_EVIDENCE_ROWS:
+                raise DiagnosticBoundExceeded("evidence_bound")
             evidence = conn.execute("SELECT evidence_id,digest FROM evidence").fetchall()
             target = conn.execute(
                 "SELECT digest,source_type,source_ref,source_object_id,observed_at,payload_json "
@@ -141,5 +155,7 @@ def inspect_source_candidate(db_path, traces_path):
                 "unexpected_filename_count": len(files.keys() - expected.keys()),
                 "expected_filename_collisions": collisions,
                 "marker": marker}
+    except DiagnosticBoundExceeded:
+        return {**base, "status": "BOUNDED_LIMIT"}
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return {**base, "status": "UNAVAILABLE_OR_INVALID"}

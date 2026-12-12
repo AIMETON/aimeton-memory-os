@@ -117,5 +117,24 @@ class G4SourceDiagnosticTest(unittest.TestCase):
         self.assertEqual(r["unexpected_filename_count"], 1)
 
 
+    def test_bounds_withhold_marker_and_coverage(self):
+        for bound in ("MAX_EVIDENCE_ROWS", "MAX_INVENTORY_FILES"):
+            with self.subTest(bound=bound), patch.object(diag, bound, 1):
+                r = self.inspect()
+                self.assertEqual(r["status"], "BOUNDED_LIMIT")
+                self.assertNotIn("marker", r)
+                self.assertNotIn("evidence_count", r)
+
+    def test_trace_metadata_mismatch_cannot_be_accepted(self):
+        p = self.traces / diag._name(diag.MARKER_ID)
+        before = diag._inventory(self.traces)[p.name]
+        changed = list(before)
+        changed[0] += 1
+        with sqlite3.connect(self.db) as c:
+            digest = c.execute("SELECT digest FROM evidence WHERE evidence_id=?",
+                               (diag.MARKER_ID,)).fetchone()[0]
+        self.assertFalse(diag._trace_matches(p, tuple(changed), diag.MARKER_ID, digest))
+
+
 if __name__ == "__main__":
     unittest.main()
