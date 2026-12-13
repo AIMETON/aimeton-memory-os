@@ -89,5 +89,24 @@ class MissionContextTests(unittest.TestCase):
         self.assertIn("[REDACTED]", result)
 
 
+    def test_closed_pull_and_successful_retry_supersede_versions_only_in_current_view(self):
+        stamp = "2026-11-02T00:00:00Z"
+        with sqlite3.connect(self.db) as c:
+            for row, payload in zip(self.rows[:2], ({"number":15,"state":"closed"},
+                                                    {"id":12,"conclusion":"success"})):
+                c.execute("UPDATE evidence SET source_object_id=? WHERE evidence_id=?",
+                          (row[5]+"@"+row[6],row[0]))
+                c.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)",
+                          (row[0]+"-new", *row[1:5], row[5]+"@"+stamp, stamp, json.dumps(payload)))
+        current = self.query(limit=1)
+        self.assertEqual(current["history_total"], 5)
+        self.assertFalse(current["current_experiments"]["open_pull_requests"])
+        self.assertFalse(current["blockers"]["observed_failed_runs"])
+        self.assertFalse(current["next_safe_step"]["evidence_refs"])
+        prior = self.query(as_of="2026-11-01T23:59:59Z")
+        self.assertEqual(len(prior["current_experiments"]["open_pull_requests"]), 1)
+        self.assertEqual(prior["next_safe_step"]["evidence_refs"], ["e2"])
+
+
 if __name__ == "__main__":
     unittest.main()

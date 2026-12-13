@@ -128,9 +128,14 @@ def compile_mission_context(
         conn.close()
 
     # Reconstruct current observed state by object, while preserving full history.
-    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    latest: dict[tuple[str, str, str], dict[str, Any]] = {}
     for entry in entries:
-        key = (str(entry["source_type"]), str(entry["source_object_id"]))
+        typ, oid = str(entry["source_type"]), str(entry["source_object_id"])
+        if typ in {"github.pull_snapshot", "github.workflow_run"}:
+            numeric, sep, version = oid.partition("@")
+            if sep and numeric.isdecimal() and version == entry["observed_at"]:
+                oid = numeric
+        key = (entry["partition"], typ, oid)
         latest[key] = entry
     recent = sorted(latest.values(), key=lambda e: (e["observed_at"], e["evidence_id"]), reverse=True)
     open_items = [e for e in recent if e["source_type"] == "github.pull_snapshot"

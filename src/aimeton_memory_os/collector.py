@@ -507,6 +507,24 @@ def _iter_pages(client: Any, path: str, *, max_pages: int = 20) -> Iterable[dict
     raise PaginationBudgetExceeded("source pagination budget exhausted")
 
 
+def _recent_pulls(client: GitHubReadOnlyClient, path: str, cursor: Cursor) -> Iterable[dict[str, Any]]:
+    """Only PRs support explicit descending updated order. Never use for Actions."""
+    previous = None
+    for page in range(1, PAGE_BUDGET["pull_snapshots"] + 1):
+        items = client.get_page(path.replace("direction=asc", "direction=desc"), page, 100)
+        for item in items:
+            stamp = item["updated_at"]
+            datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+            if previous is not None and stamp > previous:
+                raise ValueError("non-monotone updated order")
+            previous = stamp
+            yield item
+        # A tie can span pages and include higher IDs on the next page.
+        if len(items) < 100 or previous < cursor.observed_at:
+            return
+    raise PaginationBudgetExceeded("pull update window exceeds budget")
+
+
 def _cursor_for(item: dict[str, Any], timestamp_field: str = "created_at") -> Cursor:
     return Cursor(str(item[timestamp_field]), int(item["id"]))
 
@@ -634,6 +652,10 @@ def collect_repository(
             pages = (_conditional_pages(client, path, store, timestamp_field, PAGE_BUDGET[name], cursor)
                      if variant_policy and type(client) is GitHubReadOnlyClient
                      else _iter_pages(client, path, max_pages=PAGE_BUDGET[name]))
+            if (name == "pull_snapshots" and cursor and source_mode == "activity_stream"
+                    and type(client) is GitHubReadOnlyClient):
+                datetime.strptime(cursor.observed_at, "%Y-%m-%dT%H:%M:%SZ")
+                pages = _recent_pulls(client, path, cursor)
             for item in pages:
                 if isinstance(item, Cursor):
                     if newest is None or item > newest:

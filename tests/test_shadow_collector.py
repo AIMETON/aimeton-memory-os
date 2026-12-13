@@ -697,5 +697,21 @@ class ShadowCollectorTest(unittest.TestCase):
                                             body_bytes=2*len(good)-4))
 
 
+    def test_warm_pull_window_spans_ties_and_rejects_bad_order(self):
+        from aimeton_memory_os.collector import _recent_pulls
+        client = MagicMock()
+        t = "2026-12-01T00:00:00Z"
+        old = "2026-11-30T00:00:00Z"
+        group = [dict(id=i, updated_at=t) for i in range(100)]
+        client.get_page.side_effect = [group, [dict(id=101, updated_at=t)] + [dict(id=i, updated_at=old) for i in range(99)]]
+        items = list(_recent_pulls(client, "/pulls?direction=asc", Cursor(t,99)))
+        self.assertEqual(items[100]["id"],101)
+        self.assertEqual(client.get_page.call_count,2)
+        self.assertIn("direction=desc",client.get_page.call_args.args[0])
+        client.get_page.side_effect = [[dict(id=1,updated_at=old), group[0]]]
+        with self.assertRaises(ValueError):
+            list(_recent_pulls(client, "/pulls?direction=asc", Cursor(t,99)))
+
+
 if __name__ == "__main__":
     unittest.main()
