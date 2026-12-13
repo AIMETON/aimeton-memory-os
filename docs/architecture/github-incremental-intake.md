@@ -35,3 +35,14 @@ Removing this comparison restores historical blockers without rewriting E0.
 The transfer counters cover attempted requests, successfully decoded gzip
 pages, 304s and body bytes read to completion, excluding headers and partial
 reads interrupted before read() returned. They do not measure total wire traffic.
+
+## Updated PR window and mission view
+
+Warm activity collection orders PRs by descending update time. Stop only
+after consuming a page crossing below the committed timestamp or exhaustion.
+Ties span pages. Bad observed order withholds the cursor. Events and Actions
+retain deep revalidation because old workflows can be rerun.
+The mission view groups versioned PRs and runs by partition, type and stable
+numeric object ID. History, as-of queries and the evidence fingerprint retain
+original IDs. A later successful attempt supersedes a failure of that run
+only. A green check confers no mission or engineering acceptance.
