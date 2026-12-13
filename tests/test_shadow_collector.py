@@ -637,5 +637,65 @@ class ShadowCollectorTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_candidate_pairs_and_semantic_changes(self):
+        from aimeton_memory_os.collector import _same_assertion
+        stamp = "2026-12-01T10:00:00Z"
+        run = dict(id=14, workflow_id=7, head_sha="a"*40, run_attempt=1, status="completed",
+                   conclusion="success", updated_at=stamp, display_title="old")
+        changed = dict(run, display_title="new")
+        self.assertTrue(_same_assertion(run, changed, "github.workflow_run"))
+        for key, value in dict(head_sha="b"*40, run_attempt=2, conclusion="failure",
+                               id=15, status="queued", extra=True, workflow_id=8).items():
+            self.assertFalse(_same_assertion(run, {**changed, key: value}, "github.workflow_run"))
+        pr = dict(url="https://api.github.com/repos/AIMETON/Choke_ring_antenna/pulls/3", merged_at=None)
+        issue = dict(id=2, number=3, state="open", closed_at=None, pull_request=pr, updated_at=stamp)
+        event = dict(id=5, event="labeled", issue=issue, created_at=stamp)
+        closed = dict(issue, state="closed", closed_at=stamp, pull_request=dict(pr, merged_at=stamp))
+        self.assertTrue(_same_assertion(event, dict(event, issue=closed), "github.issue_event"))
+        for key, value in dict(id=7, number=4, unknown=True, pull_request=dict(pr, url="other", merged_at=stamp)).items():
+            self.assertFalse(_same_assertion(event, dict(event, issue={**closed, key: value}), "github.issue_event"))
+
+    def test_variant_pair_requires_both_digests_and_original_identity(self):
+        from aimeton_memory_os.collector import _workflow_run_envelope
+        repo = "AIMETON/Choke_ring_antenna"
+        run = dict(id=14, workflow_id=7, head_sha="a"*40, run_attempt=1, status="completed",
+                   conclusion="success", updated_at="2026-12-01T10:00:00Z", display_title="old")
+        with tempfile.TemporaryDirectory() as root:
+            store = SQLiteShadowStore(Path(root) / "shadow.db")
+            try:
+                base = _workflow_run_envelope(repo, run, partition="development")
+                store.append(base)
+                store.preserve_representation(_workflow_run_envelope(
+                    repo, dict(run, display_title="new"), partition="development"))
+                v = next(x["payload"] for x in store.iter_envelopes() if x["source_type"].endswith("_variant"))
+                args = ("github.workflow_run", "development", base["source_ref"], repo)
+                self.assertTrue(store._checked_pair(v, *args))
+                self.assertEqual(store.unresolved_representations(repo, args[0], args[1]), 0)
+                self.assertEqual(store.count(), 2)
+                self.assertEqual(v["classification"], "unresolved")
+                store.db.execute("UPDATE evidence SET digest='bad' WHERE source_type=?", (args[0],))
+                self.assertEqual(store.unresolved_representations(repo, args[0], args[1]), 1)
+                store.db.rollback()
+                for field in ("original_digest", "representation_digest", "original_source_object_id",
+                              "source_reported_at", "original_evidence_id", "schema"):
+                    self.assertFalse(store._checked_pair({**v, field: "bad"}, *args))
+            finally:
+                store.close()
+
+    def test_compressed_retry_and_stats(self):
+        import gzip
+        client = GitHubReadOnlyClient("fixture")
+        good = gzip.compress(b'[{"id":7}]')
+        def response(data):
+            result = MagicMock()
+            result.__enter__.return_value.headers = {"Content-Encoding": "gzip"}
+            result.__enter__.return_value.read.return_value = data
+            return result
+        with patch("urllib.request.urlopen", side_effect=[response(good[:-4]), response(good)]), patch("time.sleep"):
+            self.assertEqual(client.get_page("/issues/events", 1), [{"id": 7}])
+        self.assertEqual(client.stats, dict(requests=2, gzip_pages=1, unchanged_pages=0,
+                                            body_bytes=2*len(good)-4))
+
+
 if __name__ == "__main__":
     unittest.main()
