@@ -18,3 +18,20 @@ terminal errors and evidence IDs against a full pass on a fixed source.
 Expect fewer comment pages and potentially fewer downloaded bodies, no
 reduction in event or Actions page requests. Without validators benefit
 for those streams is zero. Live availability and performance unverified.
+
+## C02 pair comparison v1
+
+The original E0, variant, historical classification and trace remain immutable.
+For development C02 only, durable_unresolved counts remaining blockers after
+recomputing both payload hashes, variant identity and original binding.
+The per-pass unresolved counter still reports raw classifications.
+A run title alone may vary with stable workflow, SHA, attempt, status and
+all other fields. For issue events only the embedded open-to-merged PR
+snapshot may advance (closed_at, merged_at, state, updated_at, comments,
+draft to ready). Every other field including PR URLs must match.
+This conveys no authority to infer a merge or success from a title or snapshot.
+Removing this comparison restores historical blockers without rewriting E0.
+
+The transfer counters cover attempted requests, successfully decoded gzip
+pages, 304s and body bytes read to completion, excluding headers and partial
+reads interrupted before read() returned. They do not measure total wire traffic.

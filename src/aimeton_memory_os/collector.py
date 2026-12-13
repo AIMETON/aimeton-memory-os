@@ -6,6 +6,8 @@ Copyright (c) 2026 AIMETON Project
 
 from __future__ import annotations
 
+import gzip
+import zlib
 import http.client
 import json
 import os
@@ -122,6 +124,56 @@ def _event_or_run_projection(payload: dict[str, Any], typ: str) -> dict[str, Any
     return result
 
 
+def _same_assertion(old: dict, new: dict, typ: str) -> bool:
+    """Compare only the observed presentation deltas. Preserve both raw payloads."""
+    if type(old.get("id")) is not int or old["id"] <= 0:
+        return False
+    if typ == "github.workflow_run":
+        if not all(isinstance(obj.get("display_title"), str) for obj in (old, new)):
+            return False
+        if not all(old.get(key) for key in ("workflow_id", "head_sha", "run_attempt", "status", "updated_at")):
+            return False
+        return payload_digest({**old, "display_title": new["display_title"]}) == payload_digest(new)
+    if typ != "github.issue_event" or not old.get("event") or not old.get("created_at"):
+        return False
+    left, right = old.get("issue"), new.get("issue")
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    if not all(type(left.get(k)) is int and left[k] > 0 for k in ("id", "number")):
+        return False
+    pr, merged = left.get("pull_request"), right.get("pull_request")
+    if not isinstance(pr, dict) or not isinstance(merged, dict) or not pr.get("url"):
+        return False
+    if left.get("state") != "open" or right.get("state") != "closed":
+        return False
+    if "merged_at" not in pr or pr["merged_at"] is not None or not merged.get("merged_at"):
+        return False
+    if "closed_at" not in left or left["closed_at"] is not None or not right.get("closed_at"):
+        return False
+    try:
+        for stamp in (right["closed_at"], merged["merged_at"], left["updated_at"], right["updated_at"]):
+            if not isinstance(stamp, str) or len(stamp) != 20:
+                return False
+            datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, KeyError):
+        return False
+    if right["updated_at"] < left["updated_at"]:
+        return False
+    for obj in (left, right):
+        if "draft" in obj and type(obj["draft"]) is not bool:
+            return False
+        if "comments" in obj and (type(obj["comments"]) is not int or obj["comments"] < 0):
+            return False
+    if left.get("draft") != right.get("draft") and right.get("draft") is not False:
+        return False
+    projected = dict(left)
+    for key in ("state", "updated_at", "closed_at", "comments", "draft"):
+        if key in left and key in right:
+            projected[key] = right[key]
+    projected["pull_request"] = {**pr, "merged_at": merged["merged_at"]}
+    return payload_digest({**old, "issue": projected}) == payload_digest(new)
+
+
 class SQLiteShadowStore:
     """Durable append-only E0 store plus resumable stream cursors."""
 
@@ -234,17 +286,52 @@ class SQLiteShadowStore:
         )
         return self.append(variant), classification
 
+    def _checked_pair(self, v: dict, typ: str, partition: str, ref: str, repo: str) -> bool:
+        """Recompute the binding from the immutable original and variant."""
+        row = self.db.execute(
+            "SELECT digest,source_object_id,observed_at,payload_json FROM evidence "
+            "WHERE evidence_id=? AND source_type=? AND partition_name=? AND source_ref=?",
+            (v.get("original_evidence_id"), typ, partition, ref)).fetchone()
+        if row is None:
+            return False
+        digest, oid, stamp, raw = row
+        old, new = json.loads(raw), v.get("raw_representation")
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return False
+        if (v.get("schema") != "amos.github.representation-variant.v1"
+                or v.get("original_digest") != digest or payload_digest(old) != digest
+                or v.get("representation_digest") != payload_digest(new)
+                or v.get("original_source_object_id") != oid or v.get("source_reported_at") != stamp):
+            return False
+        make = _event_envelope if typ == "github.issue_event" else _workflow_run_envelope
+        try:
+            expected = make(repo, old, partition=partition)
+        except (ValueError, KeyError, TypeError):
+            return False
+        return (expected["evidence_id"] == v["original_evidence_id"]
+                and expected["source_ref"] == ref and expected["source_object_id"] == oid
+                and expected["observed_at"] == stamp and _same_assertion(old, new, typ))
+
     def unresolved_representations(self, repo: str, typ: str, partition: str) -> int:
-        # A disappeared/reverted source response does not resolve a durable
-        # conflict. No resolution grant or history rewrite is introduced here.
+        # Derived C02 comparison v1. Neither disappearance nor a new page
+        # validator resolves an observation. Recheck both immutable rows.
         count = 0
         prefix = f"https://api.github.com/repos/{repo}/"
-        for ref, raw in self.db.execute(
-                "SELECT source_ref,payload_json FROM evidence WHERE source_type=? AND partition_name=?",
+        for ref, raw, eid, stored, oid in self.db.execute(
+                "SELECT source_ref,payload_json,evidence_id,digest,source_object_id "
+                "FROM evidence WHERE source_type=? AND partition_name=?",
                 (REPRESENTATION_TYPE, partition)):
             if str(ref).startswith(prefix):
                 item = json.loads(raw)
                 if item.get("original_source_type") == typ and item.get("classification") == "unresolved":
+                    key = payload_digest([item.get("original_evidence_id"), item.get("representation_digest")])
+                    if (repo == "AIMETON/Choke_ring_antenna" and partition == "development"
+                            and typ in {"github.issue_event", "github.workflow_run"}
+                            and eid == f"github:representation-variant:v1:{key}"
+                            and oid == f"{item.get('original_source_object_id')}@representation:{key}"
+                            and stored == payload_digest(item)
+                            and self._checked_pair(item, typ, partition, ref, repo)):
+                        continue
                     count += 1
         return count
 
@@ -311,6 +398,7 @@ class GitHubReadOnlyClient:
         self.token = token or os.environ.get("GH_TOKEN")
         self.api_base = api_base.rstrip("/")
         self.retries_used = 0
+        self.stats = {"requests": 0, "gzip_pages": 0, "unchanged_pages": 0, "body_bytes": 0}
 
     def get_page(self, path: str, page: int, per_page: int = 100) -> list[dict[str, Any]]:
         items, _ = self.read_page(path, page, per_page, None)
@@ -324,6 +412,7 @@ class GitHubReadOnlyClient:
         url = f"{self.api_base}{path}{sep}per_page={per_page}&page={page}"
         headers = {
             "Accept": "application/vnd.github+json",
+            "Accept-Encoding": "gzip",
             "User-Agent": "AIMETON-AMOS-Shadow-Collector",
         }
         if etag:
@@ -335,15 +424,33 @@ class GitHubReadOnlyClient:
             try:
                 # A partially received body is never decoded or appended.
                 # Reissue exactly the same GET, without changing its page.
+                self.stats["requests"] += 1
                 with urllib.request.urlopen(request, timeout=30) as response:
-                    raw = response.read()
+                    if response.headers.get("Content-Encoding") == "gzip":
+                        import io
+                        encoded = response.read()
+                        self.stats["body_bytes"] += len(encoded)
+                        with gzip.GzipFile(fileobj=io.BytesIO(encoded)) as body:
+                            raw = body.read(32 * 1024 * 1024 + 1)
+                        self.stats["gzip_pages"] += 1
+                        if not raw or len(raw) > 32 * 1024 * 1024:
+                            raise ValueError("invalid gzip page size")
+                    else:
+                        raw = response.read()
+                        self.stats["body_bytes"] += len(raw)
                     validator = response.headers.get("ETag")
                 break
             except urllib.error.HTTPError as error:
                 if error.code != 304 or not etag:
                     raise
+                self.stats["unchanged_pages"] += 1
                 error.close()
                 return None, etag
+            except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+                if attempt + 1 >= MAX_PAGE_ATTEMPTS or self.retries_used >= MAX_COLLECTION_RETRIES:
+                    raise ConnectionError("broken compressed page") from error
+                self.retries_used += 1
+                time.sleep(0.25 * (2 ** attempt))
             except RETRYABLE_READ_ERRORS:
                 if (attempt + 1 >= MAX_PAGE_ATTEMPTS
                         or self.retries_used >= MAX_COLLECTION_RETRIES):
@@ -584,4 +691,6 @@ def collect_repository(
             entry["failure_code"] = failure
         result["streams"][name] = entry
         result["appended"] += appended
+    if type(client) is GitHubReadOnlyClient:
+        result["transfer"] = dict(client.stats)
     return result
