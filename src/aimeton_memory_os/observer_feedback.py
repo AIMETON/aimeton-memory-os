@@ -1,4 +1,4 @@
-"""Offline Observer-01 owner journal. No connection to operational E0 or grants."""
+"""Observer-01 owner journals. Separate from E0. The host supplies the live guard."""
 from __future__ import annotations
 
 import json
@@ -10,44 +10,21 @@ from uuid import UUID
 from .continuity import payload_digest
 
 
-class LabFeedback:
+class _Journal:
     """One trusted embedding supplies an isolated root, current scope and lease guard."""
+
+    filename: str
 
     def __init__(self, root: Path, scope: str, guard):
         if not re.fullmatch("[0-9a-f]{64}", scope):
             raise ValueError("invalid scope")
         self.scope, self.guard = scope, guard
-        self.db = sqlite3.connect(root / "observer-lab.sqlite")
+        self.db = sqlite3.connect(root / self.filename)
         self.db.execute("CREATE TABLE IF NOT EXISTS feedback (op TEXT PRIMARY KEY, "
                         "scope TEXT NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL)")
 
     def close(self):
         self.db.close()
-
-    def _check(self, key, value):
-        if value["scope"] != self.scope or key != value["operation"]:
-            raise PermissionError("foreign operation")
-        if payload_digest(["observer-feedback-v1", self.scope, str(UUID(value["event"]))]) != key:
-            raise ValueError("operation binding")
-        if set(value) != {"scope", "operation", "event", "version", "facts", "unknown", "prior",
-                          "context", "snapshot", "source", "artifact", "mission_version", "checkpoint"}:
-            raise ValueError("unsupported schema")
-        facts = value["facts"]
-        if (not isinstance(facts, dict) or not facts or not set(facts) <= {"K1","K2"}
-                or value["unknown"] != sorted({"K1","K2"} - facts.keys())
-                or not all(isinstance(v, str) and v for v in facts.values())):
-            raise ValueError("invalid coverage")
-        if len(facts) == 2:
-            row = self.db.execute("SELECT body FROM feedback WHERE scope=? AND digest=?",
-                                  (self.scope, value["prior"])).fetchone()
-            if not row:
-                raise ValueError("missing predecessor")
-            prior = json.loads(row[0])
-            if (payload_digest(prior) != value["prior"] or prior["version"] != value["version"]
-                    or prior["facts"] != {"K1": facts["K1"]} or facts["K1"] == facts["K2"]):
-                raise ValueError("invalid predecessor")
-        elif value["prior"] is not None:
-            raise ValueError("unnecessary predecessor")
 
     def lookup(self, key):
         self.guard()
@@ -77,3 +54,91 @@ class LabFeedback:
                 raise ValueError("conflicting feedback")
             self.guard()
         return h
+
+
+class LabFeedback(_Journal):
+    filename = "observer-lab.sqlite"
+
+    def _check(self, key, value):
+        if value["scope"] != self.scope or key != value["operation"]:
+            raise PermissionError("foreign operation")
+        if payload_digest(["observer-feedback-v1", self.scope, str(UUID(value["event"]))]) != key:
+            raise ValueError("operation binding")
+        if set(value) != {"scope", "operation", "event", "version", "facts", "unknown", "prior",
+                          "context", "snapshot", "source", "artifact", "mission_version", "checkpoint"}:
+            raise ValueError("unsupported schema")
+        facts = value["facts"]
+        if (not isinstance(facts, dict) or not facts or not set(facts) <= {"K1","K2"}
+                or value["unknown"] != sorted({"K1","K2"} - facts.keys())
+                or not all(isinstance(v, str) and v for v in facts.values())):
+            raise ValueError("invalid coverage")
+        if len(facts) == 2:
+            row = self.db.execute("SELECT body FROM feedback WHERE scope=? AND digest=?",
+                                  (self.scope, value["prior"])).fetchone()
+            if not row:
+                raise ValueError("missing predecessor")
+            prior = json.loads(row[0])
+            if (payload_digest(prior) != value["prior"] or prior["version"] != value["version"]
+                    or prior["facts"] != {"K1": facts["K1"]} or facts["K1"] == facts["K2"]):
+                raise ValueError("invalid predecessor")
+        elif value["prior"] is not None:
+            raise ValueError("unnecessary predecessor")
+
+
+class DecisionFeedback(_Journal):
+    """Fixed-scope, measured outcomes only. No raw content or mission truth."""
+    filename = "observer-decisions.sqlite"
+    models = ("MiniMaxAI/MiniMax-M2.7", "deepseek-ai/DeepSeek-V4-Flash-0731",
+              "zai-org/GLM-5.3-Flash")
+
+    def __init__(self, root, scope, guard):
+        guard()
+        super().__init__(root, scope, guard)
+        with self.db:
+            for field in ("index", "attempt"):
+                self.db.execute(f"""CREATE UNIQUE INDEX IF NOT EXISTS unique_{field}
+                    ON feedback(scope, json_extract(body, '$.{field}'))""")
+
+    def _check(self, key, value):
+        from decimal import Decimal
+        if set(value) != {"scope", "operation", "event", "prior", "index", "request",
+                          "model", "attempt", "usd", "answer_sha256", "decision", "reason"}:
+            raise ValueError("unsupported schema")
+        if value["scope"] != self.scope or key != value["operation"]:
+            raise PermissionError("foreign operation")
+        event = value["event"]
+        idx = value["index"]
+        if (type(idx) is not int or not 0 <= idx <= 2 or not re.fullmatch("[0-9a-f]{64}", event)
+                or key != payload_digest(["observer-decision-v1", self.scope, event])
+                or type(value["attempt"]) is not int or value["model"] not in self.models):
+            raise ValueError("operation binding")
+        if idx == 0:
+            legacy = "observer-minimax-w4-v1"
+            if (event != payload_digest(["AIMETON/aimeton-infrastructure", 49129176441,
+                                        151127960508, legacy])
+                    or value["request"] != legacy or value["attempt"] != 11
+                    or value["model"] != self.models[0] or value["usd"] != "0.000000099"
+                    or value["prior"] is not None or value["answer_sha256"] is not None
+                    or value["decision"] is not None or value["reason"] != "exact_ok_mismatch"):
+                raise ValueError("invalid historical evidence")
+            return
+        label = value["decision"]
+        expected = ("WAIT", "REVIEW")[idx - 1]
+        reason = "invalid_label" if label is None else (
+            "verified" if label == expected else "wrong_label")
+        if (label not in (None, "WAIT", "REVIEW") or value["reason"] not in (reason, "truncated")
+                or not re.fullmatch("[0-9a-f]{64}", value["answer_sha256"])
+                or value["request"] != "obs-" + key
+                or not re.fullmatch(r"[0-9.]{1,28}([Ee][+-]?[0-9]{1,3})?", value["usd"])
+                or not 0 <= Decimal(value["usd"]) <= Decimal("0.001")):
+            raise ValueError("invalid outcome")
+        row = self.db.execute("""SELECT op,body FROM feedback WHERE scope=? AND digest=?
+                              AND json_extract(body, '$.index')=?""",
+                              (self.scope, value["prior"], idx - 1)).fetchone()
+        if not row:
+            raise ValueError("missing predecessor")
+        prior = json.loads(row[1])
+        self._check(row[0], prior)
+        if (payload_digest(prior) != value["prior"] or prior["attempt"] >= value["attempt"]
+                or (prior["reason"] != "verified" and prior["model"] == value["model"])):
+            raise ValueError("invalid predecessor")
