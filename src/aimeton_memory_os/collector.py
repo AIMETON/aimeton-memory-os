@@ -467,7 +467,7 @@ class GitHubReadOnlyClient:
 
 def _conditional_pages(client: GitHubReadOnlyClient, path: str, store: SQLiteShadowStore,
                        field: str, budget: int, cursor: Cursor | None) -> Iterable[dict[str, Any] | Cursor]:
-    """Reuse only fully consumed pages under the same committed lower bound."""
+    """A fully consumed page covers the same or a narrower eligibility window."""
     db = store.db
     db.execute("""CREATE TABLE IF NOT EXISTS github_page_checks_v1 (
         page_key TEXT PRIMARY KEY, lower_bound TEXT NOT NULL, etag TEXT NOT NULL,
@@ -476,8 +476,21 @@ def _conditional_pages(client: GitHubReadOnlyClient, path: str, store: SQLiteSha
     for page in range(1, budget + 1):
         key = json.dumps([client.api_base, path, field, page, 100, "development"])
         saved = db.execute(
-            "SELECT etag,high_time,high_id FROM github_page_checks_v1 WHERE page_key=? AND lower_bound=?",
-            (key, bound)).fetchone()
+            "SELECT etag,high_time,high_id,lower_bound FROM github_page_checks_v1 WHERE page_key=?",
+            (key,)).fetchone()
+        if saved and saved[3] != bound:
+            # At the old bound all rows above it were consumed. On forward
+            # progress eligibility only shrinks. Reset/rewind must re-read.
+            try:
+                prior = json.loads(saved[3])
+                reusable = cursor is not None and (prior is None or (
+                    isinstance(prior, list) and len(prior) == 2
+                    and isinstance(prior[0], str) and type(prior[1]) is int
+                    and Cursor(*prior) <= cursor))
+            except (TypeError, ValueError):
+                reusable = False
+            if not reusable:
+                saved = None
         items, etag = client.read_page(path, page, 100, saved[0] if saved else None)
         if items is None:
             if not saved:

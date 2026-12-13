@@ -713,5 +713,29 @@ class ShadowCollectorTest(unittest.TestCase):
             list(_recent_pulls(client, "/pulls?direction=asc", Cursor(t,99)))
 
 
+    def test_consumed_page_revalidation_after_forward_progress_and_rewind(self):
+        from aimeton_memory_os.collector import _conditional_pages
+        client = MagicMock(api_base="fixture")
+        stamp = "2026-12-01T00:00:00Z"
+        rows = [dict(id=i, updated_at=stamp) for i in range(100)]
+        with tempfile.TemporaryDirectory() as root:
+            store = SQLiteShadowStore(Path(root) / "shadow.db")
+            try:
+                def check(bound, response):
+                    client.read_page.reset_mock()
+                    client.read_page.side_effect = [response, ([], None)]
+                    result = list(_conditional_pages(client, "/actions/runs", store, "updated_at", 2, bound))
+                    return client.read_page.call_args_list[0].args[-1], result
+                self.assertIsNone(check(Cursor(stamp,10), (rows,"tag"))[0])
+                self.assertEqual(check(Cursor(stamp,99), (None,"tag")), ("tag", [Cursor(stamp,99)]))
+                self.assertIsNone(check(Cursor(stamp,9), (rows,"new"))[0])
+                self.assertIsNone(check(None, (rows,"reset"))[0])
+                self.assertEqual(check(Cursor(stamp,100), (None,"reset"))[0], "reset")
+                tag, changed = check(Cursor(stamp,101), ([dict(id=102,updated_at=stamp)],"other"))
+                self.assertEqual((tag,changed[0]["id"]), ("reset",102))
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
