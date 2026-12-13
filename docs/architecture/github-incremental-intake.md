@@ -7,8 +7,8 @@ creation/ID gate still determines eligibility. No comment edit history claim.
 C02 development events and Actions retain pagination because a rerun of an
 old workflow can change a deep page. Only a complete 100-item page with an
 ETag can be reused after every eligible row was persisted. A 304 restores its
-candidate maximum for the same query and cursor. Short pages, missing ETags,
-and changed cursor bounds require normal reads. The SQLite table
+candidate maximum for the same query with an equal or advanced cursor. Short pages, missing ETags,
+and rewound cursor bounds require normal reads. The SQLite table
 github_page_checks_v1 is disposable acceleration state within the same
 append-only database. Discard it if restoring evidence separately. Unresolved
 variants still block completion even on 304. No token or raw response is cached.
