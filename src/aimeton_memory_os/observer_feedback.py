@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from pathlib import Path
@@ -99,20 +100,49 @@ class DecisionFeedback(_Journal):
                 self.db.execute(f"""CREATE UNIQUE INDEX IF NOT EXISTS unique_{field}
                     ON feedback(scope, json_extract(body, '$.{field}'))""")
 
+    def _catalogue(self, value):
+        source = value["source"]
+        if (type(source) is not dict or set(source) != {"url", "observed_at", "deepseek", "glm"}
+                or source["url"] != "https://api.proxy.gonka.gg/v1/models"
+                or type(source["observed_at"]) is not float or not math.isfinite(source["observed_at"])
+                or source["observed_at"] <= 0
+                or type(source["deepseek"]) is not bool or type(source["glm"]) is not bool):
+            raise ValueError("invalid catalogue projection")
+        deepseek, glm = source["deepseek"], source["glm"]
+        if (value["event"] != payload_digest(["observer-public-catalogue-v1", deepseek, glm])
+                or value["attempt"] <= 13 or not 1 <= value["index"] <= 3
+                or not ((value["model"] == self.models[1] and deepseek)
+                        or (value["model"] == self.models[2] and glm))):
+            raise ValueError("unbound catalogue outcome")
+        wait = value["decision"] == "WAIT" and value["reason"] == "verified"
+        if value["next_action"] != ("wait_catalogue_change" if wait else "review_routes"):
+            raise ValueError("inconsistent next action")
+        return "WAIT" if deepseek and glm else "REVIEW"
+
     def _check(self, key, value):
         from decimal import Decimal
-        if set(value) != {"scope", "operation", "event", "prior", "index", "request",
-                          "model", "attempt", "usd", "answer_sha256", "decision", "reason"}:
+        fields = {"scope", "operation", "event", "prior", "index", "request",
+                  "model", "attempt", "usd", "answer_sha256", "decision", "reason"}
+        public = "source" in value
+        if public:
+            fields.update(("source", "next_action"))
+        if set(value) != fields:
             raise ValueError("unsupported schema")
         if value["scope"] != self.scope or key != value["operation"]:
             raise PermissionError("foreign operation")
         event = value["event"]
         idx = value["index"]
-        if (type(idx) is not int or not 0 <= idx <= 2 or not re.fullmatch("[0-9a-f]{64}", event)
+        if (type(idx) is not int or not 0 <= idx <= (3 if public else 2) or not re.fullmatch("[0-9a-f]{64}", event)
                 or key != payload_digest(["observer-decision-v1", self.scope, event])
                 or type(value["attempt"]) is not int or value["model"] not in self.models):
             raise ValueError("operation binding")
-        if idx == 0:
+        if self.db.execute("""SELECT 1 FROM feedback WHERE scope=?
+                               AND (json_type(body, '$.source') IS NOT NULL) != ? LIMIT 1""",
+                           (self.scope, public)).fetchone():
+            raise ValueError("mixed decision histories")
+        if public:
+            expected = self._catalogue(value)
+        elif idx == 0:
             legacy = "observer-minimax-w4-v1"
             if (event != payload_digest(["AIMETON/aimeton-infrastructure", 49129176441,
                                         151127960508, legacy])
@@ -122,8 +152,9 @@ class DecisionFeedback(_Journal):
                     or value["decision"] is not None or value["reason"] != "exact_ok_mismatch"):
                 raise ValueError("invalid historical evidence")
             return
+        else:
+            expected = ("WAIT", "REVIEW")[idx - 1]
         label = value["decision"]
-        expected = ("WAIT", "REVIEW")[idx - 1]
         reason = "invalid_label" if label is None else (
             "verified" if label == expected else "wrong_label")
         if (label not in (None, "WAIT", "REVIEW") or value["reason"] not in (reason, "truncated")
@@ -132,6 +163,10 @@ class DecisionFeedback(_Journal):
                 or not re.fullmatch(r"[0-9.]{1,28}([Ee][+-]?[0-9]{1,3})?", value["usd"])
                 or not 0 <= Decimal(value["usd"]) <= Decimal("0.001")):
             raise ValueError("invalid outcome")
+        if public and idx == 1:
+            if value["prior"] is not None:
+                raise ValueError("unexpected predecessor")
+            return
         row = self.db.execute("""SELECT op,body FROM feedback WHERE scope=? AND digest=?
                               AND json_extract(body, '$.index')=?""",
                               (self.scope, value["prior"], idx - 1)).fetchone()
@@ -139,6 +174,9 @@ class DecisionFeedback(_Journal):
             raise ValueError("missing predecessor")
         prior = json.loads(row[1])
         self._check(row[0], prior)
+        if public and (prior["source"]["observed_at"] >= value["source"]["observed_at"]
+                       or prior["event"] == event):
+            raise ValueError("stale or duplicate observation")
         if (payload_digest(prior) != value["prior"] or prior["attempt"] >= value["attempt"]
                 or (prior["reason"] != "verified" and prior["model"] == value["model"])):
             raise ValueError("invalid predecessor")
