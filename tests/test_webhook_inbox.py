@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import sqlite3
 import socket
 import threading
@@ -34,7 +35,11 @@ def signed(repo="AIMETON/Choke_ring_antenna", kind="pull_request", action="synch
 
 class WebhookInboxTests(unittest.TestCase):
     def test_unix_socket_receiver_accepts_valid_hmac_and_rejects_forgery(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        # Isolate the socket protocol test from unrelated disk sync latency.
+        # Keep SQLite WAL, real files, the HMAC checks and the two-second socket deadline.
+        shared = Path("/dev/shm")
+        scratch = shared if shared.is_dir() and os.access(shared, os.W_OK | os.X_OK) else None
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
             root = Path(tmp)
             server = ThreadingUnixHTTPServer(
                 str(root / "hook.sock"),
