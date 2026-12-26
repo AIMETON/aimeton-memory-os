@@ -291,3 +291,5 @@ fallback are available. Do not reduce intake frequency before that deployment.
 [Claude Code guide / AIMETON–AMOS assessment](docs/architecture/CLAUDE_CODE_GUIDE_CONTINUITY_RESEARCH_2026-11-23.md) maps source-pinned harness, interruption/recovery and memory-evaluation patterns to existing CCC, Mission Context v1 and Issues #36/#53. Research only; no runtime admission or changes to AMOS scope, compatibility gates or preregistered ablation.
 
 [Figure The Loop — collective learning research](docs/architecture/FIGURE_THE_LOOP_COLLECTIVE_LEARNING_RESEARCH_2026-12-23.md) reserves evidence-governed experience sharing, applicability-scoped reuse, independent held-out comparison and revocation as a deferred research candidate. No runtime, schema, policy or budget change.
+
+[Organon and evidence-governed use of memory](docs/architecture/ORGANON_MEMORY_REUSE_RESEARCH_2026-12-26.md) proposes tests for continuity, competing explanations, practical verification and transfer across tasks. Research only, with no change to admission or execution.
