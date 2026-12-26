@@ -292,4 +292,4 @@ fallback are available. Do not reduce intake frequency before that deployment.
 
 [Figure The Loop — collective learning research](docs/architecture/FIGURE_THE_LOOP_COLLECTIVE_LEARNING_RESEARCH_2026-12-23.md) reserves evidence-governed experience sharing, applicability-scoped reuse, independent held-out comparison and revocation as a deferred research candidate. No runtime, schema, policy or budget change.
 
-[Organon and evidence-governed use of memory](docs/architecture/ORGANON_MEMORY_REUSE_RESEARCH_2026-12-26.md) proposes tests for continuity, competing explanations, practical verification and transfer across tasks. Research only, with no change to admission or execution.
+[Organon and evidence-governed use of memory](docs/architecture/ORGANON_MEMORY_REUSE_RESEARCH_2026-12-26.md) proposes tests for continuity, competing explanations, practical verification and transfer across tasks. Research only, with no change to admission or execution. See [implementation task #70](https://github.com/AIMETON/aimeton-memory-os/issues/70) for dependencies and offline acceptance criteria.
