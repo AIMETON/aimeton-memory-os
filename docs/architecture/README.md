@@ -29,6 +29,8 @@ The next meaningful external audit should review implementation and F1 evidence:
 
 AMOS uses **Life-and-Activity Learning**: real AIMETON work generates a governed Living Development Corpus from which evidence, observations, claims, decisions, outcomes and regression fixtures are derived. MVP starts in Shadow mode; the living stream is a development environment, not sufficient proof of effectiveness by itself. Frozen holdout and independent domain replication remain mandatory for claims.
 
+Planned research: [semantic collapse detection and memory safeguards](SEMANTIC_COLLAPSE_RESEARCH.md) — offline/shadow evaluation before any governed adaptation.
+
 ## Engineering boundary
 
 The initial implementation is contract-first. It proves one bounded vertical slice, not full fractality, multi-writer runtime, GraphDB, Kafka, OpenFGA, or a certified protected-data environment.

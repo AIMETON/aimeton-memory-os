@@ -53,6 +53,12 @@ The LDC is not a bag of embeddings and not a claim that all captured material is
 
 Derived layers never replace or rewrite E0 evidence.
 
+## Open epistemic loop and semantic collapse
+
+Collective learning is grounded in experience and independently attributable evidence, not agreement among language models. Several repeated or paraphrased E2 claims derived from the same E0 source do not become independent corroboration, and no claim is promoted by frequency or embedding similarity. Preserve contradictory observations, unresolved hypotheses, source lineage and uncertainty within existing evidence, policy and retention boundaries. Do not equate useful convergence toward a verified task outcome with semantic collapse.
+
+Research and planned safeguards: [semantic collapse research and evaluation](SEMANTIC_COLLAPSE_RESEARCH.md). These are extensions of the existing evidence-governed learning method, not proven operational capabilities or changes to the compatibility registry.
+
 ## Decision lineage
 
 AMOS must preserve not only the current decision but its lineage:
