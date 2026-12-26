@@ -28,3 +28,7 @@ Use existing E0–E4 semantics, V/R/O/A views and CR-01–CR-06 checks. The orie
 6. Compare ordinary retrieval with the proposed view and with approach revision disabled on identical snapshots and budgets. Record false closure, new verified findings, newly exposed gaps, unresolved cases, cost per resolution and successful transfer with denominators. A search plateau may trigger a different approach. It cannot establish sufficiency.
 
 Run only on synthetic or authorized retained evidence under the existing evaluation process. Independent acceptance remains pending. Share reusable experience only with its scope, provenance and revocation path.
+
+## Implementation plan
+
+[AMOS #70](https://github.com/AIMETON/aimeton-memory-os/issues/70) tracks the read-only projection. Proposed window is weeks 2–3 after program start, subject to a frozen P0 contract, fixture inventory and evaluation protocol. First implement the deterministic view, then replay baseline and adverse cases with synthetic public inputs. Deliver the versioned report before pilot use. No provider calls, authoritative writes, routing changes or false promotion in control cases. Missing prerequisites keep the affected test pending. Subsequent independent evaluation and deployment decisions are separate.
