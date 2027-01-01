@@ -12,6 +12,7 @@ on:
       - "src/**"
       - "tests/**"
       - "README.md"
+      - "docs/**"
   push:
     branches: [main]
     paths:
@@ -24,6 +25,7 @@ on:
       - "src/**"
       - "tests/**"
       - "README.md"
+      - "docs/**"
   workflow_dispatch:
 
 permissions:
