@@ -44,6 +44,49 @@ class MissionContextTests(unittest.TestCase):
         args.update(overrides)
         return compile_mission_context(self.db, **args)
 
+    def add_comment(self, partition="development", stamp="2026-10-31T23:00:00Z"):
+        with sqlite3.connect(self.db) as c:
+            c.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)",
+                      ("late", "f"*64, partition, *self.rows[2][3:5], "99", stamp,
+                       json.dumps({"body": "sentinel"})))
+
+    def test_partition_isolation(self):
+        before = self.query()
+        self.add_comment("frozen_holdout")
+        self.assertEqual(self.query(), before)
+
+    def test_utc_boundary(self):
+        self.assertEqual(self.query(as_of="2026-11-01T02:00:00+02:00")["history_total"], 1)
+        with self.assertRaises(ValueError):
+            self.query(as_of="2026-11-01T02:00:00")
+
+    def test_late_insert(self):
+        first = self.query(limit=1)
+        self.add_comment()
+        second = self.query(limit=1, cursor=first["pagination"]["next_cursor"])
+        self.assertEqual(second["history"][0]["evidence_id"], "e2")
+        self.assertEqual(second["snapshot_id"], first["snapshot_id"])
+        self.assertEqual(self.query()["history_total"], 4)
+
+    def test_cursor_policy_and_ties(self):
+        self.add_comment(stamp="2026-11-01T04:00:00+02:00")
+        first = self.query(limit=1)
+        token = first["pagination"]["next_cursor"]
+        for args in ({"subject": "other"}, {"policy_version": "new"}, {"offset": 1},
+                     {"as_of": "2026-11-01T03:00:00Z"}, {"cursor_key": b"x"*32}):
+            with self.assertRaises(ValueError):
+                self.query(limit=1, cursor=token, **args)
+        with self.assertRaises(PermissionError):
+            self.query(limit=1, cursor=token, authorized_repositories=[])
+        with self.assertRaises(ValueError):
+            self.query(limit=1, cursor="!")
+        ids = ["e1"]
+        while token:
+            page = self.query(limit=1, cursor=token)
+            ids.append(page["history"][0]["evidence_id"])
+            token = page["pagination"]["next_cursor"]
+        self.assertEqual(ids, ["e1", "e2", "e3", "late"])
+
     def test_scope_and_no_write(self):
         before = self.db.read_bytes()
         result = self.query()
