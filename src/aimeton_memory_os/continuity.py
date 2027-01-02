@@ -206,3 +206,45 @@ def recovery_assertions(bundle: dict[str, Any], expected: dict[str, Any]) -> dic
         "evidence_refs_match": set(bundle["exact_references"]) == set(expected["exact_references"]),
         "outcome": bundle["outcome"],
     }
+
+
+def recover_mission_projection(
+    state: dict[str, Any], evidence_items: list[dict[str, Any]], *,
+    authorized_scope: str, expected_digest: str,
+) -> dict[str, Any]:
+    """Recover a detached read-only projection of an independently pinned checkpoint.
+
+    The controller must reauthorize scope and load expected_digest from trusted
+    storage on every call. The checkpoint includes the ordered evidence envelopes.
+    """
+    if not authorized_scope or state.get("scope") != authorized_scope:
+        raise PermissionError("mission outside controller scope")
+    checkpoint = json.loads(_canonical_json({"state": state, "evidence": evidence_items}))
+    state, evidence_items = checkpoint["state"], checkpoint["evidence"]
+    if state.get("scope") != authorized_scope or payload_digest(checkpoint) != expected_digest:
+        raise ValueError("checkpoint mismatch")
+    validate_mission_state(state)
+    refs = state["exact_references"]
+    ids = [e["evidence_id"] for e in evidence_items]
+    if len(set(ids)) != len(ids) or set(ids) != set(refs) or len(refs) != len(ids):
+        raise ValueError("expected exactly one envelope per reference")
+    if any(d.get("evidence_ref") not in refs for d in state["decisions"]):
+        raise ValueError("unbound decision")
+    if any(_dt(t).tzinfo is None for t in
+           [state["state_as_of"], *(e["observed_at"] for e in evidence_items)]):
+        raise ValueError("timezone required")
+    bundle = compile_context_bundle(state, evidence_items)
+    if bundle["outcome"] != "admit":
+        raise ValueError("incompatible checkpoint")
+    return {
+        "schema_version": "amos.mission-projection.v1",
+        "mission_id": state["mission_id"], "scope": authorized_scope,
+        "snapshot_id": state["snapshot_id"], "checkpoint_digest": expected_digest,
+        "state_as_of": state["state_as_of"], "objective": state["objective"],
+        "decisions": state["decisions"], "commitments": state["open"],
+        "constraints": state["constraints"], "invariants": state["invariants"],
+        "completed": state["completed"], "blockers": state["blockers"],
+        "unknowns": state.get("unknowns"), "evidence_refs": refs,
+        "next_step_candidate": None if state["blockers"] else state["next_safe_action"],
+        "permitted_mutations": [],
+    }
