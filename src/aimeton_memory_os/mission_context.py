@@ -5,7 +5,12 @@ Raw GitHub text remains untrusted; it never becomes an accepted E3 decision.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
+import secrets
+import time
+from datetime import datetime, timezone
 import json
 import re
 import sqlite3
@@ -61,6 +66,37 @@ def _state(payload: dict[str, Any], source_type: str) -> str:
     return str(payload.get("event") or payload.get("state") or "observed")
 
 
+_PROCESS_KEY = secrets.token_bytes(32)
+
+
+def _utc(value: str) -> datetime:
+    instant = datetime.fromisoformat(value)
+    if instant.tzinfo is None:
+        raise ValueError("timezone required")
+    return instant.astimezone(timezone.utc)
+
+
+def _order(entry):
+    return (_utc(entry["observed_at"]), entry["source_object_id"], entry["evidence_id"])
+
+
+def _sign(data, key):
+    raw = json.dumps(data, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(hmac.digest(key, raw, "sha256") + raw).decode()
+
+
+def _resume(token, key, scope):
+    if not isinstance(token, str) or len(token) > 16384:
+        raise ValueError("invalid cursor")
+    raw = base64.b64decode(token, altchars=b"-_", validate=True)
+    if not hmac.compare_digest(hmac.digest(key, raw[32:], "sha256"), raw[:32]):
+        raise ValueError("invalid cursor")
+    data = json.loads(raw[32:])
+    if data["scope"] != scope or data["expires"] <= time.time():
+        raise ValueError("cursor expired or scope changed")
+    return data
+
+
 def compile_mission_context(
     db_path: str | Path,
     *,
@@ -69,6 +105,10 @@ def compile_mission_context(
     limit: int = 100,
     offset: int = 0,
     as_of: str | None = None,
+    cursor: str | None = None,
+    cursor_key: bytes = _PROCESS_KEY,
+    subject: str = "local",
+    policy_version: str = "development-v1",
 ) -> dict[str, Any]:
     """Build a bounded, reproducible mission view from a SQLite read transaction.
 
@@ -87,18 +127,34 @@ def compile_mission_context(
         raise ValueError("as_of must be a non-empty timestamp")
 
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    cutoff = _utc(as_of) if as_of else None
+    if not isinstance(cursor_key, bytes) or len(cursor_key) < 32:
+        raise ValueError("cursor key requires at least 32 bytes")
+    if cursor is not None and offset:
+        raise ValueError("cannot combine cursor and offset")
+    scope = [uri, project, sorted(authorized_repositories), subject, policy_version,
+             cutoff.isoformat() if cutoff else None, limit]
+    scope = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+    resume = _resume(cursor, cursor_key, scope) if cursor is not None else None
     conn = sqlite3.connect(uri, uri=True)
     try:
         # One consistent SQLite snapshot; NO writes to E0.
         conn.execute("BEGIN")
+        # E0 is append-only. Check the visible fingerprint again on resume.
+        watermark = resume["watermark"] if resume else conn.execute(
+            "SELECT coalesce(max(rowid),0) FROM evidence WHERE partition_name='development' "
+            "AND instr(source_ref, ?) = 1", (f"https://api.github.com/repos/{project}/",)
+        ).fetchone()[0]
         rows = conn.execute(
             """SELECT evidence_id,digest,partition_name,source_type,source_ref,
                       source_object_id,observed_at,payload_json
-               FROM evidence ORDER BY observed_at,source_object_id,evidence_id"""
+               FROM evidence WHERE partition_name='development' AND rowid <= ?
+               AND instr(source_ref, ?) = 1""",
+            (watermark, f"https://api.github.com/repos/{project}/"),
         )
         entries: list[dict[str, Any]] = []
         for eid, digest, partition, typ, ref, oid, observed, raw in rows:
-            if _repository(str(ref)) != project or (as_of is not None and str(observed) > as_of):
+            if _repository(str(ref)) != project or (cutoff is not None and _utc(observed) > cutoff):
                 continue
             payload = json.loads(raw)
             if not isinstance(payload, dict):
@@ -123,6 +179,7 @@ def compile_mission_context(
                     "acquisition_clock": payload.get("acquisition_clock"),
                 }
             entries.append(entry)
+        entries.sort(key=_order)
         conn.commit()
     finally:
         conn.close()
@@ -137,7 +194,7 @@ def compile_mission_context(
                 oid = numeric
         key = (entry["partition"], typ, oid)
         latest[key] = entry
-    recent = sorted(latest.values(), key=lambda e: (e["observed_at"], e["evidence_id"]), reverse=True)
+    recent = sorted(latest.values(), key=_order, reverse=True)
     open_items = [e for e in recent if e["source_type"] == "github.pull_snapshot"
                   and e["state"] == "open"]
     failures = [e for e in recent if e["source_type"] == "github.workflow_run"
@@ -147,7 +204,20 @@ def compile_mission_context(
         json.dumps([(x["evidence_id"], x["stored_digest"]) for x in entries],
                    ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    if resume:
+        if resume["snapshot"] != evidence_fingerprint:
+            raise ValueError("snapshot changed, restart pagination")
+        after = (_utc(resume["after"][0]), *resume["after"][1:])
+        offset = next((i for i, e in enumerate(entries) if _order(e) > after), len(entries))
     page = entries[offset:offset + limit]
+    next_cursor = None
+    if offset + limit < len(entries):
+        last = page[-1]
+        next_cursor = _sign({
+            "scope": scope, "watermark": watermark, "snapshot": evidence_fingerprint,
+            "expires": resume["expires"] if resume else int(time.time()) + 900,
+            "after": [last["observed_at"], last["source_object_id"], last["evidence_id"]],
+        }, cursor_key)
     return {
         "schema_version": "amos.mission-context.v1",
         "project": project, "mode": "SHADOW_READ_ONLY",
@@ -156,7 +226,7 @@ def compile_mission_context(
         "as_of": as_of or (entries[-1]["observed_at"] if entries else None),
         "objective": {"status": "UNRESOLVED", "reason": "E0 activity alone does not prove a canonical mission goal"},
         "history": page, "history_total": len(entries),
-        "pagination": {"offset": offset, "limit": limit,
+        "pagination": {"next_cursor": next_cursor, "offset": offset, "limit": limit,
                        "next_offset": offset + limit if offset + limit < len(entries) else None},
         "decisions": {"status": "UNRESOLVED", "reason": "Source comments cannot automatically become authorized E3 decisions",
                       "source_assertions": comments[:20]},
